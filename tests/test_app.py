@@ -7,6 +7,7 @@ from analyser import AnalysisError
 FAKE_REPORT = {
     "generated_utc": "2026-01-01T00:00:00+00:00",
     "facts": {"repository": "o/r"},
+    "activity": {},
     "review": "ok",
     "ai_ok": True,
     "model": "test-model",
@@ -80,3 +81,33 @@ def test_config_reports_ai_availability(client, monkeypatch):
     body = client.get("/api/config").json()
     assert body["ai_available"] is True
     assert "test-key" not in str(body)
+
+
+
+def test_index_busts_browser_cache(client):
+    response = client.get("/")
+    assert "/static/app.js?v=" in response.text
+    assert "/static/style.css?v=" in response.text
+    assert response.headers["cache-control"] == "no-cache"
+
+
+def test_list_endpoint_pages_and_caches(client, monkeypatch):
+    calls = []
+
+    def fake(repo, kind, page):
+        calls.append((repo, kind, page))
+        return {"kind": kind, "items": [], "page": page, "per_page": 10,
+                "total": 0, "total_pages": 1, "has_next": False}
+
+    monkeypatch.setattr(app_module, "list_page", fake)
+    first = client.get("/api/list", params={"repository": "o/r", "kind": "issues", "page": 2})
+    second = client.get("/api/list", params={"repository": "https://github.com/o/r", "kind": "issues", "page": 2})
+    assert first.status_code == 200 and first.json()["page"] == 2
+    assert second.json() == first.json()
+    assert calls == [("o/r", "issues", 2)]
+
+
+def test_list_endpoint_rejects_bad_input(client):
+    assert client.get("/api/list", params={"repository": "o/r", "kind": "stars"}).status_code == 400
+    assert client.get("/api/list", params={"repository": "o/r", "kind": "issues", "page": 0}).status_code == 422
+    assert client.get("/api/list", params={"repository": "nope", "kind": "issues"}).status_code == 400

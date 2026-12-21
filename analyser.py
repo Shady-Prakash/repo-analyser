@@ -67,7 +67,11 @@ def repository_name(value: str) -> str:
     return value
 
 
-def github_get(path: str) -> dict:
+GITHUB_API = "https://api.github.com/"
+
+
+def github_request(path: str) -> tuple[object, str]:
+    """GET an API path (relative to api.github.com). Returns (json, Link header)."""
     headers = {
         "Accept": "application/vnd.github+json",
         "User-Agent": "python-repository-analyser",
@@ -76,16 +80,18 @@ def github_get(path: str) -> dict:
     token = os.getenv("GITHUB_TOKEN")
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    request = Request("https://api.github.com/repos/" + path, headers=headers)
+    request = Request(GITHUB_API + path, headers=headers)
     try:
         with urlopen(request, timeout=20) as response:
-            return json.load(response)
+            body = response.read()
+            return (json.loads(body) if body else []), response.headers.get("Link", "")
     except HTTPError as exc:
         reason = {
             401: "GitHub rejected the server's token.",
             403: "Access denied or GitHub API rate limit reached. Try again later.",
             404: "Repository, branch or file not found. Check that it is public.",
             409: "Repository may be empty.",
+            422: "GitHub could not run that search.",
             429: "GitHub API rate limit reached. Try again later.",
         }.get(exc.code, "GitHub request failed.")
         raise AnalysisError(f"GitHub HTTP {exc.code}. {reason}") from exc
@@ -93,9 +99,13 @@ def github_get(path: str) -> dict:
         raise AnalysisError("Could not reach GitHub. Try again shortly.") from exc
 
 
+def github_get(path: str):
+    """GET repos/<path>."""
+    return github_request("repos/" + path)[0]
+
+
 def fetch_repository_info(repo: str) -> dict:
     data = github_get(repo)
-    print(data)
     if data.get("private") is not False:
         raise AnalysisError("Only public repositories are supported.")
     return {
@@ -183,7 +193,9 @@ def read_samples(repo: str, files: dict, facts: dict) -> tuple[dict, list]:
     return samples, warnings
 
 
-ACTIVITY_LIMIT = 10
+LIST_KINDS = ("issues", "pull_requests", "workflows", "contributors")
+PER_PAGE = {"issues": 10, "pull_requests": 10, "workflows": 10, "contributors": 12}
+MAX_PAGE = 100
 
 
 def _activity_item(item: dict, is_pr: bool) -> dict:
@@ -207,82 +219,121 @@ def _activity_item(item: dict, is_pr: bool) -> dict:
     return entry
 
 
-def fetch_activity(repo: str) -> tuple[dict, list]:
-    """Latest open issues and pull requests. Failures become warnings, not errors."""
-    activity, warnings = {"issues": [], "pull_requests": []}, []
-    try:
-        # The issues endpoint also returns pull requests; drop those.
-        items = github_get(f"{repo}/issues?state=open&sort=updated&direction=desc&per_page=30")
-        activity["issues"] = [_activity_item(i, False) for i in items
-                              if isinstance(i, dict) and "pull_request" not in i][:ACTIVITY_LIMIT]
-    except AnalysisError as exc:
-        warnings.append(f"Could not list issues: {exc}")
-    try:
-        items = github_get(f"{repo}/pulls?state=open&sort=updated&direction=desc&per_page={ACTIVITY_LIMIT}")
-        activity["pull_requests"] = [_activity_item(i, True) for i in items if isinstance(i, dict)]
-    except AnalysisError as exc:
-        warnings.append(f"Could not list pull requests: {exc}")
-    return activity, warnings
+def _last_page(link: str):
+    match = re.search(r'[?&]page=(\d+)[^>]*>;\s*rel="last"', link or "")
+    return int(match.group(1)) if match else None
 
 
-def fetch_workflows(repo: str) -> tuple[list, list]:
-    """Every GitHub Actions workflow, each with its most recent run if one is listed."""
-    try:
-        data = github_get(f"{repo}/actions/workflows?per_page=100")
-        workflows = data.get("workflows") or []
-    except (AnalysisError, AttributeError) as exc:
-        return [], [f"Could not list workflows: {exc}"]
+def _page_result(kind: str, items: list, page: int, link: str = "", total=None) -> dict:
+    per_page = PER_PAGE[kind]
+    if total is not None:
+        total_pages = max(1, -(-min(total, 1000) // per_page))
+        has_next = page < total_pages
+    else:
+        has_next = 'rel="next"' in (link or "")
+        last = _last_page(link)
+        total_pages = last if last else (page if not has_next else None)
+    return {"kind": kind, "items": items, "page": page, "per_page": per_page,
+            "total": total, "total_pages": total_pages, "has_next": has_next}
 
-    latest, warnings = {}, []
+
+def _workflow_entry(wf: dict, run) -> dict:
+    return {
+        "name": CONTROL_CHARS.sub("", str(wf.get("name") or wf.get("path") or ""))[:120],
+        "path": wf.get("path"),
+        "state": wf.get("state"),
+        "url": wf.get("html_url"),
+        "latest_run": None if not run else {
+            "status": run.get("status"),
+            "conclusion": run.get("conclusion"),
+            "event": run.get("event"),
+            "branch": run.get("head_branch"),
+            "created_utc": run.get("created_at"),
+            "url": run.get("html_url"),
+        },
+    }
+
+
+def _contributor_entry(item: dict) -> dict:
+    return {
+        "login": str(item["login"])[:60],
+        "avatar_url": item.get("avatar_url"),
+        "url": item.get("html_url"),
+        "commits": item.get("contributions", 0),
+        "bot": item.get("type") == "Bot" or str(item["login"]).endswith("[bot]"),
+    }
+
+
+def list_page(repo: str, kind: str, page: int = 1) -> dict:
+    """One page of open issues, open pull requests, workflows or contributors."""
+    if kind not in LIST_KINDS:
+        raise AnalysisError("Unknown list.")
+    page = max(1, min(int(page), MAX_PAGE))
+    per = PER_PAGE[kind]
+    paging = f"per_page={per}&page={page}"
+
+    if kind == "issues":
+        # The search API counts issues without pull requests, so pages are full and totals exact.
+        query = quote(f"repo:{repo} is:issue is:open", safe="")
+        try:
+            data, _ = github_request(f"search/issues?q={query}&sort=updated&order=desc&{paging}")
+            items = [_activity_item(i, False) for i in data.get("items", []) if isinstance(i, dict)]
+            return _page_result(kind, items, page, total=int(data.get("total_count", 0)))
+        except (AnalysisError, AttributeError):
+            # Search has its own, lower rate limit. Fall back to the issues list, which
+            # mixes in pull requests, so a page may hold fewer than PER_PAGE issues.
+            data, link = github_request(
+                f"repos/{repo}/issues?state=open&sort=updated&direction=desc&{paging}")
+            items = [_activity_item(i, False) for i in data
+                     if isinstance(i, dict) and "pull_request" not in i]
+            return _page_result(kind, items, page, link)
+
+    if kind == "pull_requests":
+        data, link = github_request(
+            f"repos/{repo}/pulls?state=open&sort=updated&direction=desc&{paging}")
+        items = [_activity_item(i, True) for i in data if isinstance(i, dict)]
+        return _page_result(kind, items, page, link)
+
+    if kind == "contributors":
+        data, link = github_request(f"repos/{repo}/contributors?{paging}")
+        items = [_contributor_entry(i) for i in (data if isinstance(data, list) else [])
+                 if isinstance(i, dict) and i.get("login")]
+        return _page_result(kind, items, page, link)
+
+    # workflows
+    data, _ = github_request(f"repos/{repo}/actions/workflows?{paging}")
+    workflows = data.get("workflows") or [] if isinstance(data, dict) else []
+    latest = {}
     if workflows:
         try:
-            runs = github_get(f"{repo}/actions/runs?per_page=100").get("workflow_runs") or []
-            for run in runs:  # newest first, so keep the first run seen per workflow
+            runs, _ = github_request(f"repos/{repo}/actions/runs?per_page=100")
+            for run in runs.get("workflow_runs") or []:  # newest first
                 latest.setdefault(run.get("workflow_id"), run)
-        except (AnalysisError, AttributeError) as exc:
-            warnings.append(f"Could not list workflow runs: {exc}")
-
-    result = []
-    for wf in workflows:
-        run = latest.get(wf.get("id"))
-        result.append({
-            "name": CONTROL_CHARS.sub("", str(wf.get("name") or wf.get("path") or ""))[:120],
-            "path": wf.get("path"),
-            "state": wf.get("state"),
-            "url": wf.get("html_url"),
-            "latest_run": None if not run else {
-                "status": run.get("status"),
-                "conclusion": run.get("conclusion"),
-                "event": run.get("event"),
-                "branch": run.get("head_branch"),
-                "created_utc": run.get("created_at"),
-                "url": run.get("html_url"),
-            },
-        })
-    return result, warnings
+        except (AnalysisError, AttributeError):
+            pass
+    items = [_workflow_entry(wf, latest.get(wf.get("id"))) for wf in workflows]
+    return _page_result(kind, items, page, total=int(data.get("total_count", len(items))))
 
 
-CONTRIBUTOR_LIMIT = 30
-
-
-def fetch_contributors(repo: str) -> tuple[list, list]:
-    """Top contributors by commit count, as GitHub reports them."""
-    try:
-        items = github_get(f"{repo}/contributors?per_page={CONTRIBUTOR_LIMIT}")
-    except AnalysisError as exc:
-        return [], [f"Could not list contributors: {exc}"]
-    result = []
-    for item in items if isinstance(items, list) else []:
-        if not isinstance(item, dict) or not item.get("login"):
-            continue
-        result.append({
-            "login": str(item["login"])[:60],
-            "avatar_url": item.get("avatar_url"),
-            "url": item.get("html_url"),
-            "commits": item.get("contributions", 0),
-            "bot": item.get("type") == "Bot" or str(item["login"]).endswith("[bot]"),
-        })
-    return result, []
+def fetch_lists(repo: str, open_issues_and_prs=None) -> tuple[dict, list]:
+    """First page of every list. Failures become warnings, not errors."""
+    lists, warnings = {}, []
+    names = {"issues": "issues", "pull_requests": "pull requests",
+             "workflows": "workflows", "contributors": "contributors"}
+    for kind in LIST_KINDS:
+        try:
+            lists[kind] = list_page(repo, kind, 1)
+        except AnalysisError as exc:
+            lists[kind] = _page_result(kind, [], 1, total=0)
+            lists[kind]["error"] = str(exc)
+            warnings.append(f"Could not list {names[kind]}: {exc}")
+    # GitHub's open_issues_count covers issues and pull requests together.
+    prs, issues = lists["pull_requests"], lists["issues"]
+    if (prs["total"] is None and issues["total"] is not None
+            and isinstance(open_issues_and_prs, int) and "error" not in prs):
+        prs["total"] = max(open_issues_and_prs - issues["total"], len(prs["items"]))
+        prs["total_pages"] = max(1, -(-prs["total"] // prs["per_page"]))
+    return lists, warnings
 
 
 def model_name() -> str:
@@ -403,17 +454,11 @@ def analyze_repository(repository: str, *, use_ai: bool = True,
         facts["sample_warnings"] = warnings
     facts["excerpt_paths"] = list(samples)
 
-    activity, activity_warnings = fetch_activity(repo)
-    facts["open_issues_listed"] = len(activity["issues"])
-    facts["open_pull_requests_listed"] = len(activity["pull_requests"])
-    workflows, workflow_warnings = fetch_workflows(repo)
-    activity["workflows"] = workflows
-    facts["workflows_total"] = len(workflows)
-    activity_warnings += workflow_warnings
-    contributors, contributor_warnings = fetch_contributors(repo)
-    activity["contributors"] = contributors
-    facts["contributors_listed"] = len(contributors)
-    activity_warnings += contributor_warnings
+    activity, activity_warnings = fetch_lists(repo, facts.get("open_issues"))
+    for kind, key in (("issues", "open_issues_total"), ("pull_requests", "open_pull_requests_total"),
+                      ("workflows", "workflows_total")):
+        facts[key] = activity[kind]["total"]
+    facts["contributors_on_first_page"] = len(activity["contributors"]["items"])
     if activity_warnings:
         facts["activity_warnings"] = activity_warnings
 
@@ -457,23 +502,21 @@ def main() -> int:
     print(json.dumps(report["facts"], indent=2))
     if report["facts"]["partial_tree"]:
         print("Warning: partial file listing. Counts cover returned files only.")
-    for label, key in (("OPEN ISSUES", "issues"), ("OPEN PULL REQUESTS", "pull_requests")):
-        print(f"\n{label}")
-        for item in report["activity"][key] or []:
-            print(f"  #{item['number']} {item['title']} ({item['author']})")
-        if not report["activity"][key]:
+    lines = {
+        "issues": lambda i: f"#{i['number']} {i['title']} ({i['author']})",
+        "pull_requests": lambda i: f"#{i['number']} {i['title']} ({i['author']})",
+        "workflows": lambda w: f"{w['name']} ({w['path']}): "
+                               f"{(w['latest_run'] or {}).get('conclusion') or (w['latest_run'] or {}).get('status') or 'no runs'}",
+        "contributors": lambda p: f"{p['login']}: {p['commits']} commits",
+    }
+    for kind, line in lines.items():
+        listing = report["activity"][kind]
+        total = listing["total"] if listing["total"] is not None else "?"
+        print(f"\n{kind.replace('_', ' ').upper()} (page 1, {total} total)")
+        for item in listing["items"]:
+            print("  " + line(item))
+        if not listing["items"]:
             print("  none")
-    print("\nWORKFLOWS")
-    for wf in report["activity"]["workflows"]:
-        run = wf["latest_run"] or {}
-        print(f"  {wf['name']} ({wf['path']}): {run.get('conclusion') or run.get('status') or 'no runs'}")
-    if not report["activity"]["workflows"]:
-        print("  none")
-    print("\nTOP CONTRIBUTORS")
-    for person in report["activity"]["contributors"][:10]:
-        print(f"  {person['login']}: {person['commits']} commits")
-    if not report["activity"]["contributors"]:
-        print("  none")
     print("\nAI REVIEW")
     print(report["review"])
     if args.json:

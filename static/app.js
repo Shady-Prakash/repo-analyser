@@ -384,9 +384,7 @@ function render(report) {
   $("copy-review").hidden = $("download-md").hidden = $("review-issue").hidden = !report.ai_ok;
   if (report.ai_ok) $("review-issue").href = reviewIssueUrl(f.repository, report.review);
 
-  renderActivity(f.repository, report.activity || {});
-  renderWorkflows(f.repository, (report.activity || {}).workflows);
-  renderContributors(f.repository, (report.activity || {}).contributors);
+  resetLists(f.repository, report.activity || {});
   $("tab-review").textContent = report.ai_ok ? "AI review" : "AI review (off)";
 
   // Structure
@@ -449,26 +447,6 @@ function activityItem(item, isPr) {
   </li>`;
 }
 
-function renderActivity(repo, activity) {
-  const base = `https://github.com/${repo}`;
-  $("new-issue").href = `${base}/issues/new`;
-  $("all-issues").href = `${base}/issues`;
-  $("new-pr").href = `${base}/compare`;
-  $("all-pulls").href = `${base}/pulls`;
-
-  const sections = [
-    ["r-issues", "count-issues", activity.issues, false, "No open issues 🎉"],
-    ["r-pulls", "count-pulls", activity.pull_requests, true, "No open pull requests."],
-  ];
-  for (const [listId, countId, items, isPr, emptyText] of sections) {
-    const list = items || [];
-    $(countId).textContent = list.length >= 10 ? "10+" : String(list.length);
-    $(listId).innerHTML = list.length
-      ? list.map((item) => activityItem(item, isPr)).join("")
-      : `<li class="empty">${escapeHtml(emptyText)}</li>`;
-  }
-}
-
 const RUN_LABELS = {
   success: "Passing", failure: "Failing", cancelled: "Cancelled", skipped: "Skipped",
   timed_out: "Timed out", action_required: "Needs approval", neutral: "Neutral",
@@ -502,37 +480,169 @@ function workflowItem(wf) {
   </li>`;
 }
 
-function renderWorkflows(repo, workflows) {
-  const list = workflows || [];
-  $("all-actions").href = `https://github.com/${repo}/actions`;
-  $("count-actions").textContent = String(list.length);
-  $("r-workflows").innerHTML = list.length
-    ? list.map(workflowItem).join("")
-    : '<li class="empty">No GitHub Actions workflows in this repository.</li>';
+function personItem(p, topCommits) {
+  const avatar = /^https:\/\/avatars\.githubusercontent\.com\//.test(p.avatar_url || "")
+    ? `<img src="${escapeHtml(p.avatar_url + (p.avatar_url.includes("?") ? "&" : "?") + "s=80")}" alt="" loading="lazy" width="40" height="40">`
+    : '<span class="avatar" aria-hidden="true"></span>';
+  const url = /^https:\/\/github\.com\//.test(p.url || "") ? p.url : "#";
+  const width = Math.max(2, Math.round(((p.commits || 0) / (topCommits || 1)) * 100));
+  return `<li><a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">
+    ${avatar}
+    <div>
+      <strong>${escapeHtml(p.login)}${p.bot ? ' <span class="label">bot</span>' : ""}</strong>
+      <span class="muted">${compact(p.commits)} commit${p.commits === 1 ? "" : "s"}</span>
+      <div class="share" aria-hidden="true"><span style="width:${width}%"></span></div>
+    </div>
+  </a></li>`;
 }
 
-function renderContributors(repo, people) {
-  const list = people || [];
-  $("all-people").href = `https://github.com/${repo}/graphs/contributors`;
-  $("count-people").textContent = list.length >= 30 ? "30+" : String(list.length);
-  const total = list.reduce((sum, p) => sum + (p.commits || 0), 0) || 1;
-  $("r-people").innerHTML = list.length
-    ? list.map((p) => {
-        const avatar = /^https:\/\/avatars\.githubusercontent\.com\//.test(p.avatar_url || "")
-          ? `<img src="${escapeHtml(p.avatar_url + (p.avatar_url.includes("?") ? "&" : "?") + "s=80")}" alt="" loading="lazy" width="40" height="40">`
-          : '<span class="avatar" aria-hidden="true"></span>';
-        const url = /^https:\/\/github\.com\//.test(p.url || "") ? p.url : "#";
-        const pct = Math.round(((p.commits || 0) / total) * 100);
-        return `<li><a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">
-          ${avatar}
-          <div>
-            <strong>${escapeHtml(p.login)}${p.bot ? ' <span class="label">bot</span>' : ""}</strong>
-            <span class="muted">${compact(p.commits)} commit${p.commits === 1 ? "" : "s"} · ${pct === 0 && p.commits ? "<1" : pct}%</span>
-            <div class="share" aria-hidden="true"><span style="width:${pct}%"></span></div>
-          </div>
-        </a></li>`;
-      }).join("")
-    : '<li class="empty">No contributors listed.</li>';
+/* ---------- paged lists ---------- */
+
+const LISTS = {
+  issues: {
+    list: "r-issues", count: "count-issues", pager: "pager-issues", noun: "issues",
+    item: (i) => activityItem(i, false), empty: "No open issues 🎉",
+  },
+  pull_requests: {
+    list: "r-pulls", count: "count-pulls", pager: "pager-pulls", noun: "pull requests",
+    item: (i) => activityItem(i, true), empty: "No open pull requests.",
+  },
+  workflows: {
+    list: "r-workflows", count: "count-actions", pager: "pager-actions", noun: "workflows",
+    item: workflowItem, empty: "No GitHub Actions workflows in this repository.",
+  },
+  contributors: {
+    list: "r-people", count: "count-people", pager: "pager-people", noun: "contributors",
+    item: (p) => personItem(p, listState.topCommits), empty: "No contributors listed.",
+  },
+};
+
+// Pages already loaded for the current repository, so going back is instant.
+const listState = { repo: null, pages: {}, current: {}, totals: {}, loading: {}, topCommits: 1 };
+
+function resetLists(repo, activity) {
+  listState.repo = repo;
+  listState.pages = {};
+  listState.current = {};
+  listState.totals = {};
+  listState.loading = {};
+  const firstPeople = activity.contributors?.items || [];
+  listState.topCommits = Math.max(1, ...firstPeople.map((p) => p.commits || 0));
+
+  const base = `https://github.com/${repo}`;
+  $("new-issue").href = `${base}/issues/new`;
+  $("all-issues").href = `${base}/issues`;
+  $("new-pr").href = `${base}/compare`;
+  $("all-pulls").href = `${base}/pulls`;
+  $("all-actions").href = `${base}/actions`;
+  $("all-people").href = `${base}/graphs/contributors`;
+
+  for (const kind of Object.keys(LISTS)) {
+    const data = normaliseListing(kind, activity[kind]);
+    listState.pages[kind] = new Map([[1, data]]);
+    listState.totals[kind] = data;
+    renderList(kind, data);
+  }
+}
+
+// Reports cached before pagination existed hold plain arrays.
+function normaliseListing(kind, value) {
+  if (Array.isArray(value)) {
+    return { kind, items: value, page: 1, per_page: value.length || 10, total: value.length, total_pages: 1, has_next: false };
+  }
+  return value || { kind, items: [], page: 1, per_page: 10, total: 0, total_pages: 1, has_next: false };
+}
+
+function countLabel(data) {
+  if (data.total !== null && data.total !== undefined) return compact(data.total);
+  if (data.total_pages > 1) return `${compact((data.total_pages - 1) * data.per_page)}+`;
+  if (data.has_next) return `${data.items.length}+`;
+  return String(data.items.length);
+}
+
+function renderList(kind, data) {
+  const cfg = LISTS[kind];
+  listState.current[kind] = data.page;
+  $(cfg.count).textContent = countLabel(listState.totals[kind]);
+
+  const list = $(cfg.list);
+  list.removeAttribute("aria-busy");
+  list.classList.remove("is-loading");
+  if (data.error && !data.items.length) {
+    list.innerHTML = `<li class="empty">${escapeHtml(data.error)}</li>`;
+  } else {
+    list.innerHTML = data.items.length
+      ? data.items.map(cfg.item).join("")
+      : `<li class="empty">${escapeHtml(data.page > 1 ? "Nothing more on this page." : cfg.empty)}</li>`;
+  }
+  renderPager(kind, data);
+}
+
+function renderPager(kind, data) {
+  const cfg = LISTS[kind];
+  const pager = $(cfg.pager);
+  const totals = listState.totals[kind];
+  const totalPages = data.total_pages || totals.total_pages;
+  const hasPrev = data.page > 1;
+  const hasNext = data.has_next || (totalPages && data.page < totalPages);
+  if (!hasPrev && !hasNext) { pager.hidden = true; pager.innerHTML = ""; return; }
+
+  const start = (data.page - 1) * data.per_page + 1;
+  const end = start + data.items.length - 1;
+  const of = totals.total !== null && totals.total !== undefined ? ` of ${compact(totals.total)}` : "";
+  const range = data.items.length ? `${start}–${end}${of} ${cfg.noun}` : "";
+  const pageText = totalPages ? `Page ${data.page} of ${totalPages}` : `Page ${data.page}`;
+
+  pager.hidden = false;
+  pager.innerHTML = `
+    <button type="button" class="ghost" data-go="${data.page - 1}" ${hasPrev ? "" : "disabled"} aria-label="Previous page">← Previous</button>
+    <span class="pager-info" aria-live="polite"><strong>${pageText}</strong>${range ? `<span class="muted"> · ${escapeHtml(range)}</span>` : ""}</span>
+    <button type="button" class="ghost" data-go="${data.page + 1}" ${hasNext ? "" : "disabled"} aria-label="Next page">Next →</button>`;
+}
+
+async function goToPage(kind, page) {
+  const cfg = LISTS[kind];
+  const repo = listState.repo;
+  if (!repo || page < 1 || listState.loading[kind]) return;
+  const pane = $(cfg.list).closest('[role="tabpanel"]');
+
+  const cached = listState.pages[kind].get(page);
+  if (cached) {
+    renderList(kind, cached);
+    pane.scrollIntoView({ block: "nearest" });
+    return;
+  }
+
+  listState.loading[kind] = true;
+  const list = $(cfg.list);
+  list.setAttribute("aria-busy", "true");
+  list.classList.add("is-loading");
+  $(cfg.pager).querySelectorAll("button").forEach((b) => { b.disabled = true; });
+  const info = $(cfg.pager).querySelector(".pager-info");
+  if (info) info.innerHTML = `<span class="spinner inline" aria-hidden="true"></span> Loading page ${page}…`;
+
+  try {
+    const params = new URLSearchParams({ repository: repo, kind, page: String(page) });
+    const response = await fetch(`/api/list?${params}`);
+    const data = await response.json().catch(() => ({}));
+    if (listState.repo !== repo) return;  // a different repository was analysed meanwhile
+    if (!response.ok) throw new Error(typeof data.detail === "string" ? data.detail : `Could not load page ${page}.`);
+    listState.pages[kind].set(page, data);
+    renderList(kind, data);
+    pane.scrollIntoView({ block: "nearest" });
+  } catch (err) {
+    toast(err.message || `Could not load page ${page}.`);
+    renderList(kind, listState.pages[kind].get(listState.current[kind]));
+  } finally {
+    listState.loading[kind] = false;
+  }
+}
+
+for (const [kind, cfg] of Object.entries(LISTS)) {
+  $(cfg.pager).addEventListener("click", (e) => {
+    const button = e.target.closest("button[data-go]");
+    if (button && !button.disabled) goToPage(kind, Number(button.dataset.go));
+  });
 }
 
 /* ---------- tabs ---------- */

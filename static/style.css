@@ -321,6 +321,21 @@ pre code { background: none; padding: 0; }
 .share span { display: block; height: 100%; background: var(--accent); }
 .people .empty { grid-column: 1 / -1; }
 
+/* Pagination */
+.pager {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border);
+}
+.pager .ghost:disabled { opacity: 0.45; cursor: not-allowed; }
+.pager-info { text-align: center; font-size: 0.88rem; display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: center; }
+.spinner.inline { display: inline-block; width: 14px; height: 14px; color: var(--accent); }
+.is-loading { opacity: 0.45; pointer-events: none; transition: opacity 0.15s; }
+@media (max-width: 560px) {
+  .pager { flex-wrap: wrap; }
+  .pager-info { order: -1; width: 100%; }
+  .pager .ghost { flex: 1; }
+}
+
 /* Structure */
 .facts { display: grid; grid-template-columns: max-content 1fr; gap: 12px 22px; margin: 0; }
 .facts dt { color: var(--muted); font-size: 0.9rem; padding-top: 2px; }

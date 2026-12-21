@@ -157,6 +157,7 @@
           </div>
         </div>
         <ul id="r-issues" class="items"></ul>
+        <nav id="pager-issues" class="pager" aria-label="Issue pages" hidden></nav>
       </div>
 
       <div id="pane-pulls" role="tabpanel" aria-labelledby="tab-pulls" class="panel" hidden>
@@ -171,6 +172,7 @@
           </div>
         </div>
         <ul id="r-pulls" class="items"></ul>
+        <nav id="pager-pulls" class="pager" aria-label="Pull request pages" hidden></nav>
       </div>
 
       <div id="pane-actions" role="tabpanel" aria-labelledby="tab-actions" class="panel" hidden>
@@ -184,19 +186,21 @@
           </div>
         </div>
         <ul id="r-workflows" class="items"></ul>
+        <nav id="pager-actions" class="pager" aria-label="Workflow pages" hidden></nav>
       </div>
 
       <div id="pane-people" role="tabpanel" aria-labelledby="tab-people" class="panel" hidden>
         <div class="pane-head">
           <div>
             <h3>Contributors</h3>
-            <p class="muted small">Ranked by commits on the default branch.</p>
+            <p class="muted small">Ranked by commits on the default branch. Bars compare with the top contributor.</p>
           </div>
           <div class="actions">
             <a id="all-people" class="ghost" target="_blank" rel="noopener noreferrer">View all ↗</a>
           </div>
         </div>
         <ul id="r-people" class="people"></ul>
+        <nav id="pager-people" class="pager" aria-label="Contributor pages" hidden></nav>
       </div>
 
       <div id="pane-structure" role="tabpanel" aria-labelledby="tab-structure" class="panel" hidden>
