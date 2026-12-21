@@ -1,0 +1,465 @@
+"use strict";
+
+const $ = (id) => document.getElementById(id);
+const EXAMPLES = ["expressjs/express", "pallets/flask", "gin-gonic/gin"];
+const RECENT_KEY = "repo-analyser.recent";
+const REPO_PATTERN = /^[\w-]+\/[\w.-]+$/;
+
+const els = {
+  form: $("form"), field: $("field"), repo: $("repo"), hint: $("hint"),
+  submit: $("submit"), useAi: $("use_ai"), samples: $("include_samples"),
+  loading: $("loading"), steps: $("steps"), elapsed: $("elapsed"),
+  error: $("error"), result: $("result"), toast: $("toast"),
+};
+const HINT_DEFAULT = els.hint.innerHTML;
+
+let lastReport = null;
+let lastRequest = null;
+let controller = null;
+let timers = [];
+
+/* ---------- helpers ---------- */
+
+function escapeHtml(text) {
+  return String(text ?? "").replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  })[c]);
+}
+
+function normaliseRepo(value) {
+  let v = String(value || "").trim().replace(/\/+$/, "").replace(/\.git$/, "");
+  v = v.replace(/^(https?:\/\/)?(www\.)?github\.com\//i, "");
+  // Accept deep links such as owner/repo/tree/main/src
+  const parts = v.split("/");
+  if (parts.length > 2) v = parts.slice(0, 2).join("/");
+  return v;
+}
+
+function toast(message) {
+  els.toast.textContent = message;
+  els.toast.classList.add("show");
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => els.toast.classList.remove("show"), 2200);
+}
+
+async function copyText(text, message) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(message);
+  } catch {
+    toast("Copy failed. Select the text and copy it manually.");
+  }
+}
+
+function downloadFile(name, content, type) {
+  const blob = new Blob([content], { type });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+function relativeTime(iso) {
+  if (!iso) return "—";
+  const days = Math.floor((Date.now() - new Date(iso).getTime()) / 86400000);
+  if (days < 1) return "today";
+  if (days < 30) return `${days}d ago`;
+  if (days < 365) return `${Math.floor(days / 30)}mo ago`;
+  return `${(days / 365).toFixed(1)}y ago`;
+}
+
+function compact(n) {
+  if (n === null || n === undefined) return "—";
+  return Intl.NumberFormat("en", { notation: "compact" }).format(n);
+}
+
+/* ---------- Markdown (escape first, so model output can't inject HTML) ---------- */
+
+function inline(text) {
+  return escapeHtml(text)
+    .replace(/`([^`]+)`/g, "<code>$1</code>")
+    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+    .replace(/(^|[^*\w])\*([^*\s][^*]*)\*/g, "$1<em>$2</em>")
+    .replace(/&lt;br\s*\/?&gt;/gi, "<br>");
+}
+
+function renderMarkdown(md) {
+  const lines = String(md || "").replace(/\r\n/g, "\n").split("\n");
+  const out = [];
+  const isList = (l) => /^\s*([-*+]|\d+[.)])\s+/.test(l);
+  const isTable = (l) => /^\s*\|.*\|\s*$/.test(l);
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (/^\s*```/.test(line)) {
+      const code = [];
+      i++;
+      while (i < lines.length && !/^\s*```/.test(lines[i])) code.push(lines[i++]);
+      i++;
+      out.push(`<pre><code>${escapeHtml(code.join("\n"))}</code></pre>`);
+    } else if (/^#{1,6}\s+/.test(line)) {
+      const [, hashes, text] = line.match(/^(#{1,6})\s+(.*)$/);
+      const level = hashes.length <= 2 ? 3 : 4;
+      out.push(`<h${level}>${inline(text.replace(/#+\s*$/, ""))}</h${level}>`);
+      i++;
+    } else if (isTable(line)) {
+      const rows = [];
+      while (i < lines.length && isTable(lines[i])) rows.push(lines[i++]);
+      const cells = (r) => r.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
+      const body = rows.filter((r) => !/^\s*\|[\s:|-]+\|\s*$/.test(r));
+      const [head, ...rest] = body;
+      out.push("<table><thead><tr>" + cells(head).map((c) => `<th>${inline(c)}</th>`).join("") +
+        "</tr></thead><tbody>" +
+        rest.map((r) => "<tr>" + cells(r).map((c) => `<td>${inline(c)}</td>`).join("") + "</tr>").join("") +
+        "</tbody></table>");
+    } else if (isList(line)) {
+      const ordered = /^\s*\d/.test(line);
+      const items = [];
+      while (i < lines.length && (isList(lines[i]) || /^\s{2,}\S/.test(lines[i]))) {
+        if (isList(lines[i])) items.push(lines[i].replace(/^\s*([-*+]|\d+[.)])\s+/, ""));
+        else items[items.length - 1] += " " + lines[i].trim();
+        i++;
+      }
+      const tag = ordered ? "ol" : "ul";
+      out.push(`<${tag}>${items.map((it) => `<li>${inline(it)}</li>`).join("")}</${tag}>`);
+    } else if (/^>\s?/.test(line)) {
+      const quote = [];
+      while (i < lines.length && /^>\s?/.test(lines[i])) quote.push(lines[i++].replace(/^>\s?/, ""));
+      out.push(`<blockquote>${inline(quote.join(" "))}</blockquote>`);
+    } else if (line.trim() === "" || /^\s*([-*_])\1{2,}\s*$/.test(line)) {
+      i++;
+    } else {
+      const para = [];
+      while (i < lines.length && lines[i].trim() !== "" &&
+             !/^(#{1,6}\s|\s*```|>)/.test(lines[i]) && !isList(lines[i]) && !isTable(lines[i])) {
+        para.push(lines[i++]);
+      }
+      out.push(`<p>${inline(para.join(" "))}</p>`);
+    }
+  }
+  return out.join("\n");
+}
+
+/* ---------- recent + examples ---------- */
+
+function getRecent() {
+  try { return JSON.parse(localStorage.getItem(RECENT_KEY)) || []; } catch { return []; }
+}
+
+function saveRecent(repo) {
+  const list = [repo, ...getRecent().filter((r) => r.toLowerCase() !== repo.toLowerCase())].slice(0, 6);
+  try { localStorage.setItem(RECENT_KEY, JSON.stringify(list)); } catch { /* private mode */ }
+  renderChips();
+}
+
+function chip(repo) {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = "chip";
+  b.textContent = repo;
+  b.addEventListener("click", () => { els.repo.value = repo; start(); });
+  return b;
+}
+
+function renderChips() {
+  $("examples").replaceChildren(...EXAMPLES.map(chip));
+  const recent = getRecent();
+  $("recent-wrap").hidden = recent.length === 0;
+  $("recent").replaceChildren(...recent.map(chip));
+}
+
+$("clear-recent").addEventListener("click", () => {
+  try { localStorage.removeItem(RECENT_KEY); } catch { /* ignore */ }
+  renderChips();
+});
+
+/* ---------- states ---------- */
+
+function show(section) {
+  for (const id of ["loading", "error", "result"]) $(id).hidden = id !== section;
+}
+
+function clearTimers() {
+  timers.forEach(clearTimeout);
+  clearInterval(timers.interval);
+  timers = [];
+}
+
+function startProgress(repo, useAi, samples) {
+  const steps = [
+    ["Fetching repository details", 0],
+    ["Scanning the file tree", 1200],
+    ...(samples ? [["Reading key files", 2800]] : []),
+    ...(useAi ? [["Writing the AI review", samples ? 5000 : 3000]] : []),
+  ];
+  $("loading-repo").textContent = repo;
+  els.steps.innerHTML = steps.map(([label]) => `<li>${escapeHtml(label)}</li>`).join("");
+  const items = [...els.steps.children];
+  steps.forEach(([, at], idx) => {
+    timers.push(setTimeout(() => {
+      items.forEach((li, j) => {
+        li.classList.toggle("done", j < idx);
+        li.classList.toggle("active", j === idx);
+      });
+    }, at));
+  });
+  const began = Date.now();
+  els.elapsed.textContent = "0";
+  timers.interval = setInterval(() => {
+    els.elapsed.textContent = Math.round((Date.now() - began) / 1000);
+  }, 500);
+  show("loading");
+}
+
+function setBusy(busy) {
+  els.submit.disabled = busy;
+  els.submit.classList.toggle("busy", busy);
+  els.submit.querySelector(".btn-label").textContent = busy ? "Analysing" : "Analyse";
+}
+
+function friendlyError(status, detail) {
+  const text = detail || "Unknown error.";
+  if (status === 0) return ["Couldn't reach the server",
+    "Check your connection. On free hosting the server sleeps when idle, so the first request can take up to a minute. Try again."];
+  if (status === 400) return ["That doesn't look like a GitHub repository", "Use the form owner/repo, for example expressjs/express."];
+  if (status === 429) return ["Too many requests", "Wait a minute before analysing another repository."];
+  if (/rate limit/i.test(text)) return ["GitHub's rate limit was reached",
+    "GitHub allows a limited number of requests per hour. Try again later. If you run this server, set GITHUB_TOKEN to raise the limit."];
+  if (/404/.test(text)) return ["Repository not found", "Check the spelling, and that the repository is public."];
+  if (/empty/i.test(text)) return ["This repository looks empty", "There are no files to analyse yet."];
+  return ["Something went wrong", "Try again in a moment."];
+}
+
+function showError(status, detail) {
+  const [title, hint] = friendlyError(status, detail);
+  $("error-title").textContent = title;
+  $("error-text").textContent = status === 0 ? "" : detail || "";
+  $("error-hint").textContent = hint;
+  show("error");
+  $("retry").focus();
+}
+
+/* ---------- validation + submit ---------- */
+
+function validate() {
+  const repo = normaliseRepo(els.repo.value);
+  const ok = REPO_PATTERN.test(repo) && !/\/\.\.?$/.test(repo);
+  els.field.classList.toggle("invalid", !ok && els.repo.value.trim() !== "");
+  if (!ok) {
+    els.hint.className = "hint error";
+    els.hint.textContent = els.repo.value.trim()
+      ? "Enter a repository as owner/repo or a github.com URL."
+      : "Enter a repository to analyse.";
+    els.repo.setAttribute("aria-invalid", "true");
+    return null;
+  }
+  els.hint.className = "hint";
+  els.hint.innerHTML = HINT_DEFAULT;
+  els.repo.removeAttribute("aria-invalid");
+  return repo;
+}
+
+els.repo.addEventListener("input", () => {
+  if (els.field.classList.contains("invalid")) validate();
+});
+
+async function start() {
+  const repo = validate();
+  if (!repo) { els.repo.focus(); return; }
+  if (controller) controller.abort();
+  controller = new AbortController();
+
+  const body = { repository: repo, use_ai: els.useAi.checked && !els.useAi.disabled, include_samples: els.samples.checked };
+  lastRequest = body;
+  setBusy(true);
+  clearTimers();
+  startProgress(repo, body.use_ai, body.include_samples);
+  $("loading").scrollIntoView({ block: "nearest" });
+
+  let status = 0;
+  try {
+    const response = await fetch("/api/analyze", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+    status = response.status;
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      showError(status, typeof data.detail === "string" ? data.detail : "");
+      return;
+    }
+    lastReport = data;
+    render(data);
+    saveRecent(data.facts.repository);
+    const url = new URL(location.href);
+    url.searchParams.set("repo", data.facts.repository);
+    history.replaceState(null, "", url);
+    if (data.cached) toast("Shown from cache");
+  } catch (err) {
+    if (err.name === "AbortError") { show(lastReport ? "result" : null); return; }
+    showError(0, "");
+  } finally {
+    clearTimers();
+    setBusy(false);
+    controller = null;
+  }
+}
+
+els.form.addEventListener("submit", (e) => { e.preventDefault(); start(); });
+$("cancel").addEventListener("click", () => controller && controller.abort());
+$("retry").addEventListener("click", () => {
+  if (lastRequest) els.repo.value = lastRequest.repository;
+  start();
+});
+
+document.addEventListener("keydown", (e) => {
+  const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
+  if (e.key === "/" && !typing) { e.preventDefault(); els.repo.focus(); els.repo.select(); }
+  if (e.key === "Escape" && controller) controller.abort();
+});
+
+/* ---------- results ---------- */
+
+function codeList(values) {
+  if (!values || values.length === 0) return '<span class="muted">None found</span>';
+  return values.map((v) => `<code>${escapeHtml(Array.isArray(v) ? v.join(" = ") : v)}</code>`).join("");
+}
+
+function render(report) {
+  const f = report.facts;
+  $("r-title").textContent = f.repository;
+  $("r-desc").textContent = f.description || "No description provided.";
+  $("r-link").href = f.url || `https://github.com/${f.repository}`;
+
+  const badges = [];
+  if (f.primary_language) badges.push(["", f.primary_language]);
+  if (f.archived) badges.push(["warn", "Archived"]);
+  if (f.partial_tree) badges.push(["warn", "Partial file list"]);
+  if (report.cached) badges.push(["", "Cached"]);
+  $("r-badges").innerHTML = badges.map(([cls, t]) => `<span class="badge ${cls}">${escapeHtml(t)}</span>`).join("");
+
+  $("r-stats").innerHTML = [
+    ["Stars", compact(f.stars)],
+    ["Forks", compact(f.forks)],
+    ["Files", compact(f.files_seen) + (f.partial_tree ? "+" : "")],
+    ["Test files", compact(f.possible_test_files)],
+    ["Last push", relativeTime(f.last_push_utc)],
+    ["License", f.license || "None"],
+  ].map(([k, v]) => `<div><dt>${escapeHtml(k)}</dt><dd>${escapeHtml(v)}</dd></div>`).join("");
+
+  // Health checklist
+  const recentPush = f.last_push_utc && (Date.now() - new Date(f.last_push_utc)) < 365 * 86400000;
+  const checks = [
+    [f.root_readmes?.length > 0, "README", f.root_readmes?.[0] || "No README at the root"],
+    [f.possible_test_files > 0, "Tests", f.possible_test_files > 0 ? `${f.possible_test_files} likely test files, e.g. ${f.test_examples[0]}` : "No test files detected"],
+    [f.workflow_examples?.length > 0, "Continuous integration", f.workflow_examples?.[0] || "No GitHub Actions workflows"],
+    [Boolean(f.license), "License", f.license || "No license detected"],
+    [f.manifest_examples?.length > 0, "Dependency manifest", f.manifest_examples?.slice(0, 3).join(", ") || "No manifest found"],
+    [recentPush && !f.archived, "Actively maintained", f.archived ? "Archived" : `Last push ${relativeTime(f.last_push_utc)}`],
+  ];
+  $("r-checklist").innerHTML = checks.map(([ok, label, detail]) => `
+    <li><span class="check ${ok ? "yes" : "no"}" aria-hidden="true">${ok ? "✓" : "!"}</span>
+      <div><strong>${escapeHtml(label)}<span class="sr-only">: ${ok ? "yes" : "missing"}</span></strong>
+      <span class="muted">${escapeHtml(detail)}</span></div></li>`).join("");
+
+  // Extensions as bars
+  const exts = Object.entries(f.common_extensions || {}).sort((a, b) => b[1] - a[1]).slice(0, 7);
+  const max = Math.max(1, ...exts.map(([, n]) => n));
+  $("r-langs").innerHTML = exts.length
+    ? exts.map(([ext, n]) => `<div class="bar-row"><code>${escapeHtml(ext)}</code>
+        <div class="bar" role="img" aria-label="${escapeHtml(ext)}: ${n} files"><span style="width:${(n / max) * 100}%"></span></div>
+        <span class="n">${n}</span></div>`).join("")
+    : '<p class="muted">No file extensions found.</p>';
+
+  // Review
+  $("r-model").textContent = report.model ? `Generated by ${report.model}` : "";
+  $("r-review").innerHTML = report.ai_ok
+    ? renderMarkdown(report.review)
+    : `<p class="notice">${escapeHtml(report.review)}</p>`;
+  $("copy-review").hidden = $("download-md").hidden = !report.ai_ok;
+  $("tab-review").textContent = report.ai_ok ? "AI review" : "AI review (off)";
+
+  // Structure
+  const facts = [
+    ["Default branch", codeList([f.branch])],
+    ["Top level", codeList(f.top_level_entries)],
+    ["README", codeList(f.root_readmes)],
+    ["Test examples", codeList(f.test_examples)],
+    ["CI workflows", codeList(f.workflow_examples)],
+    ["Manifests", codeList(f.manifest_examples)],
+    ["Dependencies", codeList(f.dependencies)],
+    ["Dev dependencies", codeList(f.devDependencies)],
+    ["Scripts", codeList(f.scripts)],
+    ["Identical files", codeList(f.identical_file_examples)],
+    ["Files read", codeList(f.excerpt_paths)],
+  ];
+  if (f.sample_warnings?.length) facts.push(["Warnings", codeList(f.sample_warnings)]);
+  $("r-facts").innerHTML = facts.map(([k, v]) => `<dt>${escapeHtml(k)}</dt><dd>${v}</dd>`).join("");
+
+  $("r-json").textContent = JSON.stringify(report, null, 2);
+
+  show("result");
+  selectTab(report.ai_ok ? "tab-review" : "tab-overview", false);
+  $("r-title").focus({ preventScroll: true });
+  $("result").scrollIntoView({ block: "start" });
+}
+
+/* ---------- tabs ---------- */
+
+const tabs = [...document.querySelectorAll('[role="tab"]')];
+
+function selectTab(id, focus = true) {
+  for (const tab of tabs) {
+    const selected = tab.id === id;
+    tab.setAttribute("aria-selected", String(selected));
+    tab.tabIndex = selected ? 0 : -1;
+    $(tab.getAttribute("aria-controls")).hidden = !selected;
+    if (selected && focus) tab.focus();
+  }
+}
+
+tabs.forEach((tab, idx) => {
+  tab.addEventListener("click", () => selectTab(tab.id));
+  tab.addEventListener("keydown", (e) => {
+    const move = { ArrowRight: 1, ArrowLeft: -1 }[e.key];
+    if (move) selectTab(tabs[(idx + move + tabs.length) % tabs.length].id);
+    if (e.key === "Home") selectTab(tabs[0].id);
+    if (e.key === "End") selectTab(tabs[tabs.length - 1].id);
+  });
+});
+
+/* ---------- actions ---------- */
+
+const fileStem = () => lastReport.facts.repository.replace("/", "__");
+
+$("share").addEventListener("click", () => copyText(location.href, "Share link copied"));
+$("download").addEventListener("click", () =>
+  downloadFile(`${fileStem()}.json`, JSON.stringify(lastReport, null, 2), "application/json"));
+$("copy-review").addEventListener("click", () => copyText(lastReport.review, "Review copied"));
+$("download-md").addEventListener("click", () =>
+  downloadFile(`${fileStem()}-review.md`, `# ${lastReport.facts.repository}\n\n${lastReport.review}\n`, "text/markdown"));
+
+/* ---------- boot ---------- */
+
+async function loadConfig() {
+  try {
+    const cfg = await fetch("/api/config").then((r) => r.json());
+    $("cache-min").textContent = cfg.cache_minutes;
+    if (!cfg.ai_available) {
+      els.useAi.checked = false;
+      els.useAi.disabled = true;
+      $("ai-note").textContent = "(off: add GROQ_API_KEY to the server)";
+    }
+  } catch { /* the analyse call will report connection problems */ }
+}
+
+renderChips();
+loadConfig().then(() => {
+  const preset = new URLSearchParams(location.search).get("repo");
+  if (preset) { els.repo.value = preset; start(); }
+});

@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Repo Analyser · Understand any GitHub repository</title>
+  <meta name="description" content="Paste a public GitHub repository and get its structure, health checklist and an AI code review.">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232f5bd3'/%3E%3Cpath d='M9 21l5-5-5-5M16 22h7' stroke='white' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+
+  <nav class="topbar">
+    <a class="brand" href="/">
+      <span class="logo" aria-hidden="true"></span>
+      Repo Analyser
+    </a>
+    <a class="toplink" href="/api/docs">API</a>
+  </nav>
+
+  <main id="main">
+    <section class="hero">
+      <h1>Understand any GitHub repository in a minute</h1>
+      <p class="lede">See its structure, tests, CI and dependencies at a glance, then read an AI review with prioritised improvements.</p>
+
+      <form id="form" class="search" autocomplete="off" novalidate>
+        <label for="repo" class="sr-only">Public GitHub repository</label>
+        <div class="field" id="field">
+          <svg class="field-icon" viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+          <input id="repo" name="repository" type="text" required
+                 placeholder="owner/repo or https://github.com/owner/repo"
+                 spellcheck="false" autocapitalize="off" aria-describedby="hint">
+          <button id="submit" type="submit" class="primary">
+            <span class="btn-label">Analyse</span>
+            <span class="spinner" aria-hidden="true"></span>
+          </button>
+        </div>
+        <p id="hint" class="hint">Press <kbd>/</kbd> to focus · <kbd>Enter</kbd> to analyse</p>
+
+        <div class="options">
+          <label class="switch">
+            <input type="checkbox" id="use_ai" checked>
+            <span class="track" aria-hidden="true"></span>
+            <span>AI review <span id="ai-note" class="muted small"></span></span>
+          </label>
+          <label class="switch">
+            <input type="checkbox" id="include_samples" checked>
+            <span class="track" aria-hidden="true"></span>
+            <span>Read key files</span>
+          </label>
+        </div>
+      </form>
+
+      <div class="chips" id="examples-wrap">
+        <span class="chips-label">Try</span>
+        <div id="examples" class="chip-row"></div>
+      </div>
+      <div class="chips" id="recent-wrap" hidden>
+        <span class="chips-label">Recent</span>
+        <div id="recent" class="chip-row"></div>
+        <button type="button" id="clear-recent" class="linkish">Clear</button>
+      </div>
+    </section>
+
+    <!-- Loading -->
+    <section id="loading" class="panel" hidden aria-live="polite" aria-busy="true">
+      <div class="loading-head">
+        <div>
+          <h2 class="loading-title">Analysing <span id="loading-repo"></span></h2>
+          <p class="muted small"><span id="elapsed">0</span>s elapsed</p>
+        </div>
+        <button type="button" id="cancel" class="ghost">Cancel</button>
+      </div>
+      <ol id="steps" class="steps"></ol>
+      <div class="skeleton">
+        <div class="sk sk-title"></div>
+        <div class="sk-grid"><div class="sk"></div><div class="sk"></div><div class="sk"></div><div class="sk"></div></div>
+        <div class="sk sk-line"></div><div class="sk sk-line short"></div>
+      </div>
+    </section>
+
+    <!-- Error -->
+    <section id="error" class="panel error-panel" hidden role="alert">
+      <div class="error-icon" aria-hidden="true">!</div>
+      <div>
+        <h2 id="error-title">Something went wrong</h2>
+        <p id="error-text"></p>
+        <p id="error-hint" class="muted small"></p>
+        <button type="button" id="retry" class="ghost">Try again</button>
+      </div>
+    </section>
+
+    <!-- Results -->
+    <section id="result" hidden>
+      <header class="result-head panel">
+        <div class="result-title">
+          <h2 id="r-title" tabindex="-1"></h2>
+          <div id="r-badges" class="badges"></div>
+        </div>
+        <p id="r-desc" class="muted"></p>
+        <div class="actions">
+          <a id="r-link" class="ghost" target="_blank" rel="noopener noreferrer">Open on GitHub ↗</a>
+          <button type="button" id="share" class="ghost">Copy share link</button>
+          <button type="button" id="download" class="ghost">Download JSON</button>
+        </div>
+        <dl id="r-stats" class="stats"></dl>
+      </header>
+
+      <div class="tabs" role="tablist" aria-label="Report sections">
+        <button role="tab" id="tab-overview" aria-controls="pane-overview" aria-selected="true">Overview</button>
+        <button role="tab" id="tab-review" aria-controls="pane-review" aria-selected="false" tabindex="-1">AI review</button>
+        <button role="tab" id="tab-structure" aria-controls="pane-structure" aria-selected="false" tabindex="-1">Structure</button>
+        <button role="tab" id="tab-raw" aria-controls="pane-raw" aria-selected="false" tabindex="-1">Raw data</button>
+      </div>
+
+      <div id="pane-overview" role="tabpanel" aria-labelledby="tab-overview" class="panel">
+        <div class="overview">
+          <div>
+            <h3>Health checklist</h3>
+            <p class="muted small">Quick signals from the file tree. They don't measure quality.</p>
+            <ul id="r-checklist" class="checklist"></ul>
+          </div>
+          <div>
+            <h3>File types</h3>
+            <div id="r-langs" class="bars"></div>
+          </div>
+        </div>
+      </div>
+
+      <div id="pane-review" role="tabpanel" aria-labelledby="tab-review" class="panel" hidden>
+        <div class="review-head">
+          <span id="r-model" class="muted small"></span>
+          <div class="actions">
+            <button type="button" id="copy-review" class="ghost">Copy</button>
+            <button type="button" id="download-md" class="ghost">Download .md</button>
+          </div>
+        </div>
+        <article id="r-review" class="review"></article>
+        <p class="muted small disclaimer">AI output can be wrong. Check claims against the cited files.</p>
+      </div>
+
+      <div id="pane-structure" role="tabpanel" aria-labelledby="tab-structure" class="panel" hidden>
+        <dl id="r-facts" class="facts"></dl>
+      </div>
+
+      <div id="pane-raw" role="tabpanel" aria-labelledby="tab-raw" class="panel" hidden>
+        <pre id="r-json"></pre>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    Reads public repositories only. Results are cached for <span id="cache-min">10</span> minutes.
+  </footer>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
