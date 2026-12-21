@@ -947,22 +947,14 @@ function fallbackBadge(isFallback) {
 
 /* ---------- AI quota wait ---------- */
 
-const AI_WAIT_KEY = "repo-analyser:ai-ready-at";
+/* The server decides when the AI is busy: it knows which backup models are still free,
+   and answers at once, without calling the AI, while every model is rate limited.
+   So the page never keeps its own copy of a countdown. */
+try { localStorage.removeItem("repo-analyser:ai-ready-at"); } catch { /* older pages saved one */ }
 
 function rememberAiWait(wait) {
   if (!wait || !wait.seconds) return null;
-  const readyAt = Date.now() + wait.seconds * 1000;
-  try { localStorage.setItem(AI_WAIT_KEY, JSON.stringify({ readyAt, scope: wait.scope, total: wait.seconds })); } catch { /* private mode */ }
-  return { readyAt, scope: wait.scope, total: wait.seconds };
-}
-
-function storedAiWait() {
-  try {
-    const wait = JSON.parse(localStorage.getItem(AI_WAIT_KEY) || "null");
-    if (wait && wait.readyAt > Date.now()) return wait;
-    localStorage.removeItem(AI_WAIT_KEY);
-  } catch { /* ignore */ }
-  return null;
+  return { readyAt: Date.now() + wait.seconds * 1000, scope: wait.scope, total: wait.seconds };
 }
 
 function formatWait(ms) {
@@ -1109,11 +1101,6 @@ function clearFixTimers() {
 async function startFixes() {
   if (!lastReport || fixState.busy) return;
   const repo = lastReport.facts.repository;
-  const waiting = storedAiWait();
-  if (waiting) {
-    showFixWait(waiting);
-    return;
-  }
   fixState.busy = true;
   fixSection("fix-loading");
   runSteps("fix-steps", [
