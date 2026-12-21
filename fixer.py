@@ -203,6 +203,9 @@ def ask_model(repo: str, contents: dict) -> dict:
     key = analyser.groq_key()
     if not key:
         raise AnalysisError("AI fixes need GROQ_API_KEY on the server.")
+    paused = analyser.current_ai_wait()
+    if paused:
+        raise analyser.AIRateLimited(analyser.rate_limit_message(paused), paused)
     model = analyser.model_name()
     options = {"reasoning_effort": "medium"} if model.startswith("openai/gpt-oss") else {}
     try:
@@ -220,6 +223,10 @@ def ask_model(repo: str, contents: dict) -> dict:
         )
         text = response.choices[0].message.content or ""
     except Exception as exc:  # the SDK raises many error types
+        wait = analyser.ai_wait_info(exc)
+        if wait:
+            analyser.note_ai_wait(wait)
+            raise analyser.AIRateLimited(analyser.rate_limit_message(wait), wait) from exc
         raise AnalysisError(analyser.explain_ai_error(exc, model, key)) from exc
     return parse_model_json(text)
 

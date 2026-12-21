@@ -229,3 +229,19 @@ def test_callback_signs_in(client, monkeypatch):
 ])
 def test_safe_next(value, expected):
     assert app_module.safe_next(value) == expected
+
+
+def test_fixes_rate_limited_returns_wait(client, monkeypatch):
+    import analyser
+
+    monkeypatch.setenv("GROQ_API_KEY", "k")
+    wait = {"seconds": 90, "scope": "day", "until": "2026-01-01T00:00:00+00:00"}
+
+    def limited(repo):
+        raise analyser.AIRateLimited("Today's free AI quota is used up.", wait)
+
+    monkeypatch.setattr(fixer, "generate_fixes", limited)
+    response = client.post("/api/fixes", json={"repository": "o/r"})
+    assert response.status_code == 429
+    assert response.headers["retry-after"] == "90"
+    assert response.json()["detail"] == {"message": "Today's free AI quota is used up.", "wait": wait}

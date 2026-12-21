@@ -509,3 +509,32 @@ pre code { background: none; padding: 0; }
   .panel { padding: 18px; }
   .hint:not(.error) { display: none; }
 }
+
+/* AI quota wait */
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.wait-card {
+  display: flex; gap: 16px; align-items: flex-start; padding: 20px;
+  border: 1px solid var(--border); border-radius: 12px; background: var(--panel);
+}
+.wait-icon {
+  width: 44px; height: 44px; flex: none; border-radius: 12px; display: grid; place-items: center;
+  background: var(--accent-soft); color: var(--accent);
+}
+.wait-icon svg { width: 24px; height: 24px; animation: wait-flip 2.4s ease-in-out infinite; }
+@keyframes wait-flip { 0%, 70% { transform: rotate(0); } 85%, 100% { transform: rotate(180deg); } }
+.wait-card.ready .wait-icon { background: var(--good-soft, #e7f6ec); color: var(--good); }
+.wait-card.ready .wait-icon svg { animation: none; }
+.wait-body { flex: 1; min-width: 0; }
+.wait-body h4 { margin: 2px 0 4px; font-size: 1.02rem; }
+.wait-body > p { margin: 0 0 14px; font-size: 0.92rem; }
+.wait-clock { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.wait-time { font: 700 2rem/1 ui-monospace, SFMono-Regular, Menlo, monospace; font-variant-numeric: tabular-nums; letter-spacing: -0.02em; }
+.wait-at { color: var(--muted); font-size: 0.88rem; }
+.wait-bar { height: 6px; border-radius: 99px; background: var(--border); overflow: hidden; margin: 12px 0 16px; }
+.wait-bar span { display: block; height: 100%; width: 0; background: var(--accent); border-radius: inherit; transition: width 1s linear; }
+.wait-card.ready .wait-bar span { background: var(--good); }
+.wait-actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.wait-retry { min-height: 40px; padding: 0 16px; font-variant-numeric: tabular-nums; }
+.wait-retry:disabled { opacity: 0.55; cursor: not-allowed; }
+@media (prefers-reduced-motion: reduce) { .wait-icon svg { animation: none; } .wait-bar span { transition: none; } }
+@media (max-width: 560px) { .wait-card { flex-direction: column; } .wait-time { font-size: 1.7rem; } }

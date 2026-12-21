@@ -197,3 +197,61 @@ def test_page_count_is_capped():
     linked = analyser._page_result("contributors", [], 1,
                                    '<https://x?page=2>; rel="next", <https://x?page=500>; rel="last"')
     assert linked["total_pages"] == analyser.MAX_PAGE
+
+
+# ---------- Groq rate limits ----------
+
+DAILY_LIMIT = ("Rate limit reached for model `openai/gpt-oss-120b` in organization `org_abc` service tier "
+               "`on_demand` on tokens per day (TPD): Limit 200000, Used 199668, Requested 3241. "
+               "Please try again in 20m56.688s. Need more tokens?")
+
+
+@pytest.fixture(autouse=True)
+def no_ai_pause():
+    analyser._ai_paused.update(until=0.0, scope="minute")
+    yield
+    analyser._ai_paused.update(until=0.0, scope="minute")
+
+
+@pytest.mark.parametrize("message, seconds, scope", [
+    (DAILY_LIMIT, 1257, "day"),
+    ("on tokens per minute (TPM): Limit 8000. Please try again in 4.2s.", 5, "minute"),
+    ("requests per day (RPD). Please try again in 1h2m3s.", 3723, "day"),
+    ("Please try again in 350ms.", 1, "minute"),
+    ("Rate limited.", 60, "minute"),
+])
+def test_ai_wait_info(message, seconds, scope):
+    wait = analyser.ai_wait_info(FakeStatusError(429, message))
+    assert wait["seconds"] == seconds and wait["scope"] == scope and wait["until"]
+
+
+def test_ai_wait_info_ignores_other_errors():
+    assert analyser.ai_wait_info(FakeStatusError(401, "Invalid API Key")) is None
+    assert analyser.ai_wait_info(FakeStatusError(413, "Request too large: too many tokens")) is None
+
+
+def test_rate_limit_message_is_friendly():
+    text = analyser.rate_limit_message({"seconds": 1257, "scope": "day"})
+    assert text == "Today's free AI quota is used up. The AI will be ready again in about 20 min 57 s."
+    assert "1 h 2 min" in analyser.rate_limit_message({"seconds": 3723, "scope": "day"})
+
+
+def test_review_pauses_after_rate_limit(monkeypatch):
+    calls = []
+
+    class Completions:
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            raise FakeStatusError(429, DAILY_LIMIT)
+
+    class Client:
+        chat = type("Chat", (), {"completions": Completions()})()
+
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test")
+    monkeypatch.setattr(analyser, "groq_client", lambda key: Client())
+    text, ok, wait = analyser.analyze_with_ai_details({}, {})
+    assert not ok and wait["scope"] == "day" and "20 min" in text and "org_" not in text
+    # While paused, Groq is not called again.
+    text, ok, wait = analyser.analyze_with_ai_details({}, {})
+    assert not ok and wait and len(calls) == 1
+    assert analyser.analyze_with_ai({}, {})[1] is False

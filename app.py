@@ -18,6 +18,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+import analyser
 import fixer
 import github_pr
 from analyser import (LIST_KINDS, MAX_PAGE, AnalysisError, analyze_repository, groq_key,
@@ -308,6 +309,9 @@ def create_fixes(body: FixRequest, request: Request):
     check_rate_limit(client_ip(request), "fixes", FIX_RATE_LIMIT)
     try:
         proposal = fixer.generate_fixes(repo)
+    except analyser.AIRateLimited as exc:
+        raise HTTPException(429, {"message": str(exc), "wait": exc.wait},
+                            headers={"Retry-After": str(exc.wait["seconds"])}) from exc
     except AnalysisError as exc:
         raise HTTPException(502, str(exc)) from exc
     store_proposal(proposal)
