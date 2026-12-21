@@ -189,3 +189,11 @@ def test_unknown_list_kind():
     with pytest.raises(AnalysisError):
         analyser.list_page("o/r", "stars", 1)
 
+
+
+def test_page_count_is_capped():
+    big = analyser._page_result("pull_requests", [], 100, total=50_000)
+    assert big["total_pages"] == analyser.MAX_PAGE and big["has_next"] is False
+    linked = analyser._page_result("contributors", [], 1,
+                                   '<https://x?page=2>; rel="next", <https://x?page=500>; rel="last"')
+    assert linked["total_pages"] == analyser.MAX_PAGE

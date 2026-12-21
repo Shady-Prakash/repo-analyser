@@ -578,72 +578,165 @@ function renderList(kind, data) {
   renderPager(kind, data);
 }
 
-function renderPager(kind, data) {
+/* Page numbers to show. Keeps a constant number of slots so buttons never jump:
+   e.g. 1 2 3 4 5 … 12  ·  1 … 5 6 7 … 12  ·  1 … 8 9 10 11 12 */
+function pageItems(current, total, siblings) {
+  const slots = siblings * 2 + 5;
+  if (total <= slots) return Array.from({ length: total }, (_, i) => i + 1);
+  const range = (from, to) => Array.from({ length: to - from + 1 }, (_, i) => from + i);
+  const leftDots = current - siblings > 3;
+  const rightDots = current + siblings < total - 2;
+  if (!leftDots) return [...range(1, 3 + siblings * 2), "…", total];
+  if (!rightDots) return [1, "…", ...range(total - (2 + siblings * 2), total)];
+  return [1, "…", ...range(current - siblings, current + siblings), "…", total];
+}
+
+const narrowScreen = window.matchMedia("(max-width: 560px)");
+
+function pagerModel(kind, data) {
+  const totals = listState.totals[kind];
+  const known = data.total_pages || totals.total_pages || null;
+  // Without a known last page, show what we can reach and hint that more exist.
+  const last = known || (data.has_next ? data.page + 1 : data.page);
+  const hasNext = data.page < last;
+  return { current: data.page, last, known: Boolean(known), hasPrev: data.page > 1, hasNext };
+}
+
+function renderPager(kind, data, loadingPage = null) {
   const cfg = LISTS[kind];
   const pager = $(cfg.pager);
-  const totals = listState.totals[kind];
-  const totalPages = data.total_pages || totals.total_pages;
-  const hasPrev = data.page > 1;
-  const hasNext = data.has_next || (totalPages && data.page < totalPages);
-  if (!hasPrev && !hasNext) { pager.hidden = true; pager.innerHTML = ""; return; }
+  const m = pagerModel(kind, data);
+  if (!m.hasPrev && !m.hasNext) { pager.hidden = true; pager.innerHTML = ""; return; }
 
+  const totals = listState.totals[kind];
   const start = (data.page - 1) * data.per_page + 1;
-  const end = start + data.items.length - 1;
-  const of = totals.total !== null && totals.total !== undefined ? ` of ${compact(totals.total)}` : "";
-  const range = data.items.length ? `${start}–${end}${of} ${cfg.noun}` : "";
-  const pageText = totalPages ? `Page ${data.page} of ${totalPages}` : `Page ${data.page}`;
+  const end = start + Math.max(data.items.length, 1) - 1;
+  const hasTotal = totals.total !== null && totals.total !== undefined;
+  const summary = data.items.length
+    ? `Showing <strong>${start}–${end}</strong>${hasTotal ? ` of <strong>${compact(totals.total)}</strong>` : ""} ${escapeHtml(cfg.noun)}`
+    : `Page ${data.page}`;
+
+  const busy = loadingPage !== null;
+  const items = pageItems(m.current, m.last, narrowScreen.matches ? 0 : 1);
+  if (!m.known && m.hasNext) items.push("…");
+
+  const numbers = items.map((n) => {
+    if (n === "…") return '<li><span class="page-gap" aria-hidden="true">…</span></li>';
+    const isCurrent = n === m.current;
+    const isLoading = n === loadingPage;
+    return `<li><button type="button" class="page-num${isCurrent ? " current" : ""}${isLoading ? " loading" : ""}"
+      data-go="${n}" ${isCurrent ? 'aria-current="page"' : ""} ${busy ? "disabled" : ""}
+      aria-label="${isCurrent ? `Page ${n}, current page` : `Go to page ${n}`}">${isLoading ? '<span class="spinner inline" aria-hidden="true"></span>' : n}</button></li>`;
+  }).join("");
 
   pager.hidden = false;
   pager.innerHTML = `
-    <button type="button" class="ghost" data-go="${data.page - 1}" ${hasPrev ? "" : "disabled"} aria-label="Previous page">← Previous</button>
-    <span class="pager-info" aria-live="polite"><strong>${pageText}</strong>${range ? `<span class="muted"> · ${escapeHtml(range)}</span>` : ""}</span>
-    <button type="button" class="ghost" data-go="${data.page + 1}" ${hasNext ? "" : "disabled"} aria-label="Next page">Next →</button>`;
+    <p class="pager-summary" aria-live="polite">${busy ? `Loading page ${loadingPage}…` : summary}</p>
+    <ul class="pager-pages">
+      <li><button type="button" class="page-step" data-go="${m.current - 1}" ${m.hasPrev && !busy ? "" : "disabled"} aria-label="Previous page">
+        <span aria-hidden="true">‹</span><span class="step-label">Prev</span></button></li>
+      ${numbers}
+      <li><button type="button" class="page-step" data-go="${m.current + 1}" ${m.hasNext && !busy ? "" : "disabled"} aria-label="Next page">
+        <span class="step-label">Next</span><span aria-hidden="true">›</span></button></li>
+    </ul>`;
 }
 
-async function goToPage(kind, page) {
+// One request per page, shared by clicks and hover prefetches.
+const inflight = new Map();
+
+function fetchPage(kind, page) {
+  const repo = listState.repo;
+  const cached = listState.pages[kind]?.get(page);
+  if (cached) return Promise.resolve(cached);
+  const key = `${repo}|${kind}|${page}`;
+  if (inflight.has(key)) return inflight.get(key);
+  const params = new URLSearchParams({ repository: repo, kind, page: String(page) });
+  const request = fetch(`/api/list?${params}`)
+    .then(async (response) => {
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(typeof data.detail === "string" ? data.detail : `Could not load page ${page}.`);
+      if (listState.repo === repo) listState.pages[kind].set(page, data);
+      return data;
+    })
+    .finally(() => inflight.delete(key));
+  inflight.set(key, request);
+  return request;
+}
+
+function prefetch(kind, page) {
+  const known = listState.pages[kind];
+  if (!known || known.has(page) || page < 1) return;
+  const m = pagerModel(kind, known.get(listState.current[kind]));
+  if (page > m.last) return;
+  fetchPage(kind, page).catch(() => { /* a click will retry and report it */ });
+}
+
+async function goToPage(kind, page, focusAfter = true) {
   const cfg = LISTS[kind];
   const repo = listState.repo;
-  if (!repo || page < 1 || listState.loading[kind]) return;
-  const pane = $(cfg.list).closest('[role="tabpanel"]');
+  const currentData = listState.pages[kind]?.get(listState.current[kind]);
+  if (!repo || !currentData || page < 1 || page === listState.current[kind] || listState.loading[kind]) return;
+  const list = $(cfg.list);
+  const pane = list.closest('[role="tabpanel"]');
 
-  const cached = listState.pages[kind].get(page);
-  if (cached) {
-    renderList(kind, cached);
-    pane.scrollIntoView({ block: "nearest" });
-    return;
-  }
+  const show = (data) => {
+    list.style.minHeight = "";
+    renderList(kind, data);
+    if (pane.getBoundingClientRect().top < 0) pane.scrollIntoView({ block: "start", behavior: "smooth" });
+    if (focusAfter) $(cfg.pager).querySelector('[aria-current="page"]')?.focus({ preventScroll: true });
+  };
+
+  if (listState.pages[kind].has(page)) { show(listState.pages[kind].get(page)); return; }
 
   listState.loading[kind] = true;
-  const list = $(cfg.list);
+  list.style.minHeight = `${list.offsetHeight}px`;  // keep the layout still while loading
   list.setAttribute("aria-busy", "true");
   list.classList.add("is-loading");
-  $(cfg.pager).querySelectorAll("button").forEach((b) => { b.disabled = true; });
-  const info = $(cfg.pager).querySelector(".pager-info");
-  if (info) info.innerHTML = `<span class="spinner inline" aria-hidden="true"></span> Loading page ${page}…`;
+  renderPager(kind, currentData, page);
 
   try {
-    const params = new URLSearchParams({ repository: repo, kind, page: String(page) });
-    const response = await fetch(`/api/list?${params}`);
-    const data = await response.json().catch(() => ({}));
-    if (listState.repo !== repo) return;  // a different repository was analysed meanwhile
-    if (!response.ok) throw new Error(typeof data.detail === "string" ? data.detail : `Could not load page ${page}.`);
-    listState.pages[kind].set(page, data);
-    renderList(kind, data);
-    pane.scrollIntoView({ block: "nearest" });
+    const data = await fetchPage(kind, page);
+    if (listState.repo !== repo) return;  // another repository was analysed meanwhile
+    show(data);
   } catch (err) {
+    list.style.minHeight = "";
     toast(err.message || `Could not load page ${page}.`);
-    renderList(kind, listState.pages[kind].get(listState.current[kind]));
+    renderList(kind, currentData);
   } finally {
     listState.loading[kind] = false;
   }
 }
 
 for (const [kind, cfg] of Object.entries(LISTS)) {
-  $(cfg.pager).addEventListener("click", (e) => {
+  const pager = $(cfg.pager);
+  pager.addEventListener("click", (e) => {
     const button = e.target.closest("button[data-go]");
     if (button && !button.disabled) goToPage(kind, Number(button.dataset.go));
   });
+  const warm = (e) => {
+    const button = e.target.closest("button[data-go]");
+    if (button && !button.disabled) prefetch(kind, Number(button.dataset.go));
+  };
+  pager.addEventListener("pointerover", warm);
+  pager.addEventListener("focusin", warm);
+  pager.addEventListener("keydown", (e) => {
+    const current = listState.current[kind];
+    if (e.key === "ArrowLeft") { e.preventDefault(); goToPage(kind, current - 1); }
+    if (e.key === "ArrowRight") {
+      e.preventDefault();
+      const m = pagerModel(kind, listState.pages[kind].get(current));
+      if (m.hasNext) goToPage(kind, current + 1);
+    }
+  });
 }
+
+// Re-draw pagers when the screen crosses the phone breakpoint.
+narrowScreen.addEventListener("change", () => {
+  for (const kind of Object.keys(LISTS)) {
+    const data = listState.pages[kind]?.get(listState.current[kind]);
+    if (data && !listState.loading[kind]) renderPager(kind, data);
+  }
+});
 
 /* ---------- tabs ---------- */
 

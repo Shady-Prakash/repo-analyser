@@ -233,6 +233,9 @@ def _page_result(kind: str, items: list, page: int, link: str = "", total=None) 
         has_next = 'rel="next"' in (link or "")
         last = _last_page(link)
         total_pages = last if last else (page if not has_next else None)
+    if total_pages:
+        total_pages = min(total_pages, MAX_PAGE)  # the API serves at most MAX_PAGE pages
+        has_next = has_next and page < total_pages
     return {"kind": kind, "items": items, "page": page, "per_page": per_page,
             "total": total, "total_pages": total_pages, "has_next": has_next}
 
@@ -332,7 +335,7 @@ def fetch_lists(repo: str, open_issues_and_prs=None) -> tuple[dict, list]:
     if (prs["total"] is None and issues["total"] is not None
             and isinstance(open_issues_and_prs, int) and "error" not in prs):
         prs["total"] = max(open_issues_and_prs - issues["total"], len(prs["items"]))
-        prs["total_pages"] = max(1, -(-prs["total"] // prs["per_page"]))
+        prs["total_pages"] = min(MAX_PAGE, max(1, -(-prs["total"] // prs["per_page"])))
     return lists, warnings
 
 
