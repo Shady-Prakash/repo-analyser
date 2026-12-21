@@ -111,3 +111,112 @@ def test_list_endpoint_rejects_bad_input(client):
     assert client.get("/api/list", params={"repository": "o/r", "kind": "stars"}).status_code == 400
     assert client.get("/api/list", params={"repository": "o/r", "kind": "issues", "page": 0}).status_code == 422
     assert client.get("/api/list", params={"repository": "nope", "kind": "issues"}).status_code == 400
+
+
+# ---------- sign-in, AI fixes and pull requests ----------
+
+import fixer  # noqa: E402
+import github_pr  # noqa: E402
+
+PROPOSAL = {
+    "id": "abc", "created": 0, "repository": "o/r", "branch": "main", "base_sha": "deadbeef00",
+    "model": "m", "summary": "s", "files_reviewed": ["app.py"], "modes": {"app.py": "100644"},
+    "contents": {"app.py": "x = 1\n"},
+    "findings": [{"id": "F1", "file": "app.py", "line": 1, "severity": "high", "category": "bug",
+                  "title": "t", "detail": "d", "status": "ready", "reason": "", "diff": "-x = 1\n+x = 2\n",
+                  "edits": [{"search": "x = 1", "replace": "x = 2"}]}],
+}
+
+
+@pytest.fixture
+def signed_in(client):
+    import time as _time
+    app_module._sessions["sid1"] = {"token": "tok", "user": {"login": "amy"}, "expires": _time.time() + 60}
+    client.cookies.set(app_module.SESSION_COOKIE, "sid1")
+    yield client
+    app_module._sessions.clear()
+    app_module._proposals.clear()
+
+
+def test_fixes_need_ai_key(client, monkeypatch):
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    assert client.post("/api/fixes", json={"repository": "o/r"}).status_code == 503
+
+
+def test_fixes_hide_file_contents(client, monkeypatch):
+    import time as _time
+    monkeypatch.setenv("GROQ_API_KEY", "k")
+    monkeypatch.setattr(fixer, "generate_fixes", lambda repo: {**PROPOSAL, "created": _time.time()})
+    body = client.post("/api/fixes", json={"repository": "o/r"}).json()
+    assert body["id"] == "abc" and "contents" not in body and "edits" not in body["findings"][0]
+    assert client.get("/api/fixes/abc").json()["id"] == "abc"
+    assert client.get("/api/fixes/nope").status_code == 404
+    app_module._proposals.clear()
+
+
+def test_pull_request_requires_sign_in_and_header(client):
+    import time as _time
+    app_module._proposals["abc"] = {**PROPOSAL, "created": _time.time()}
+    headers = {"X-Requested-With": "repo-analyser"}
+    assert client.post("/api/fixes/abc/pull-request", json={"finding_ids": ["F1"]}).status_code == 403
+    assert client.post("/api/fixes/abc/pull-request", json={"finding_ids": ["F1"]},
+                       headers=headers).status_code == 401
+    app_module._proposals.clear()
+
+
+def test_pull_request_opens_with_server_side_changes(signed_in, monkeypatch):
+    import time as _time
+    app_module._proposals["abc"] = {**PROPOSAL, "created": _time.time()}
+    seen = {}
+
+    def fake_open(token, proposal, changes, message, title, body):
+        seen.update(token=token, changes=changes, title=title)
+        return {"url": "https://github.com/o/r/pull/1", "number": 1, "branch": "b",
+                "head_repository": "o/r", "forked": False, "commit": "c"}
+
+    monkeypatch.setattr(github_pr, "open_pull_request", fake_open)
+    response = signed_in.post("/api/fixes/abc/pull-request", json={"finding_ids": ["F1"], "title": "Fix it"},
+                              headers={"X-Requested-With": "repo-analyser"})
+    assert response.status_code == 200, response.text
+    assert response.json()["applied"] == ["F1"] and response.json()["number"] == 1
+    assert seen == {"token": "tok", "changes": {"app.py": "x = 2\n"}, "title": "Fix it"}
+
+
+def test_me_and_login_redirect(client, monkeypatch):
+    assert client.get("/api/me").json()["signed_in"] is False
+    monkeypatch.delenv("GITHUB_CLIENT_ID", raising=False)
+    assert client.get("/auth/login", follow_redirects=False).status_code == 503
+    monkeypatch.setenv("GITHUB_CLIENT_ID", "cid")
+    monkeypatch.setenv("GITHUB_CLIENT_SECRET", "secret")
+    response = client.get("/auth/login", params={"next": "https://evil.example/"}, follow_redirects=False)
+    assert response.status_code == 302
+    assert response.headers["location"].startswith("https://github.com/login/oauth/authorize?client_id=cid")
+    assert "scope=public_repo" in response.headers["location"]
+    state = next(iter(app_module._oauth_states))
+    assert app_module._oauth_states[state][0] == "/"  # off-site redirect was dropped
+    app_module._oauth_states.clear()
+
+
+def test_callback_rejects_unknown_state(client):
+    response = client.get("/auth/callback", params={"code": "c", "state": "forged"}, follow_redirects=False)
+    assert response.status_code == 302 and response.headers["location"] == "/?signin=failed"
+
+
+def test_callback_signs_in(client, monkeypatch):
+    import time as _time
+    app_module._oauth_states["st"] = ("/?repo=o/r&tab=fix", _time.time() + 60)
+    monkeypatch.setattr(github_pr, "exchange_code", lambda code, uri: "tok")
+    monkeypatch.setattr(github_pr, "get_user", lambda token: {"login": "amy", "avatar_url": "", "url": ""})
+    response = client.get("/auth/callback", params={"code": "c", "state": "st"}, follow_redirects=False)
+    assert response.headers["location"] == "/?repo=o/r&tab=fix"
+    assert "httponly" in response.headers["set-cookie"].lower()
+    assert client.get("/api/me").json()["user"]["login"] == "amy"
+    app_module._sessions.clear()
+
+
+@pytest.mark.parametrize("value, expected", [
+    ("/?repo=o/r", "/?repo=o/r"), ("https://evil.example", "/"), ("//evil.example", "/"),
+    ("javascript:alert(1)", "/"), (None, "/"),
+])
+def test_safe_next(value, expected):
+    assert app_module.safe_next(value) == expected

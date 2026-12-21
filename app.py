@@ -5,16 +5,21 @@ Run locally:  uvicorn app:app --reload
 from __future__ import annotations
 
 import os
+import secrets
 import threading
 import time
 from collections import defaultdict, deque
 from pathlib import Path
+from typing import List, Optional
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+import fixer
+import github_pr
 from analyser import (LIST_KINDS, MAX_PAGE, AnalysisError, analyze_repository, groq_key,
                       list_page, model_name, repository_name)
 
@@ -22,6 +27,11 @@ STATIC_DIR = Path(__file__).parent / "static"
 RATE_LIMIT = int(os.getenv("RATE_LIMIT_PER_MINUTE", "5"))
 LIST_RATE_LIMIT = int(os.getenv("LIST_RATE_LIMIT_PER_MINUTE", "40"))
 CACHE_SECONDS = int(os.getenv("CACHE_SECONDS", "600"))
+FIX_RATE_LIMIT = int(os.getenv("FIX_RATE_LIMIT_PER_MINUTE", "3"))
+PR_RATE_LIMIT = int(os.getenv("PR_RATE_LIMIT_PER_MINUTE", "3"))
+PROPOSAL_SECONDS = 60 * 60       # how long generated fixes can be turned into a PR
+SESSION_SECONDS = 8 * 60 * 60    # how long a GitHub sign-in lasts
+SESSION_COOKIE = "ra_session"
 
 app = FastAPI(title="GitHub Repository Analyser", docs_url="/api/docs", redoc_url=None)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
@@ -29,6 +39,18 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 _lock = threading.Lock()
 _hits: dict[tuple, deque] = defaultdict(deque)
 _cache: dict[tuple, tuple[float, dict]] = {}
+_proposals: dict[str, dict] = {}
+_sessions: dict[str, dict] = {}       # session id -> {"token", "user", "expires"}
+_oauth_states: dict[str, tuple] = {}  # state -> (next path, expires)
+
+
+class FixRequest(BaseModel):
+    repository: str = Field(..., min_length=3, max_length=200)
+
+
+class PullRequestRequest(BaseModel):
+    finding_ids: List[str] = Field(..., min_length=1, max_length=fixer.MAX_FINDINGS)
+    title: Optional[str] = Field(None, max_length=120)
 
 
 class AnalyzeRequest(BaseModel):
@@ -101,6 +123,8 @@ def config():
         "model": model_name(),
         "rate_limit_per_minute": RATE_LIMIT,
         "cache_minutes": CACHE_SECONDS // 60,
+        "fixes_available": bool(groq_key()),
+        "github_sign_in_available": github_pr.oauth_configured(),
     }
 
 
@@ -157,3 +181,170 @@ def list_items(request: Request,
         raise HTTPException(502, str(exc)) from exc
     cache_put(key, result)
     return result
+
+
+# ---------- GitHub sign-in ----------
+
+def is_https(request: Request) -> bool:
+    return request.headers.get("x-forwarded-proto", request.url.scheme) == "https"
+
+
+def callback_url(request: Request) -> str:
+    base = os.getenv("PUBLIC_URL", "").rstrip("/")
+    if not base:
+        host = request.headers.get("host", "127.0.0.1:8000")
+        base = f"{'https' if is_https(request) else 'http'}://{host}"
+    return f"{base}/auth/callback"
+
+
+def safe_next(value: Optional[str]) -> str:
+    """Only allow redirects back into this site."""
+    parsed = urlparse(value or "/")
+    if parsed.scheme or parsed.netloc or not (value or "/").startswith("/") or (value or "").startswith("//"):
+        return "/"
+    return value or "/"
+
+
+def current_session(request: Request) -> Optional[dict]:
+    sid = request.cookies.get(SESSION_COOKIE)
+    if not sid:
+        return None
+    with _lock:
+        session = _sessions.get(sid)
+        if session and session["expires"] < time.time():
+            _sessions.pop(sid, None)
+            session = None
+    return session
+
+
+def require_same_site(request: Request) -> None:
+    # Cookie-authenticated writes must come from our own page's fetch() calls.
+    if request.headers.get("x-requested-with") != "repo-analyser":
+        raise HTTPException(403, "Request blocked.")
+
+
+@app.get("/auth/login", include_in_schema=False)
+def auth_login(request: Request, next: str = "/"):
+    if not github_pr.oauth_configured():
+        raise HTTPException(503, "GitHub sign-in is not set up on this server.")
+    state = secrets.token_urlsafe(24)
+    with _lock:
+        now = time.time()
+        for key in [k for k, (_, exp) in _oauth_states.items() if exp < now]:
+            _oauth_states.pop(key, None)
+        _oauth_states[state] = (safe_next(next), now + 600)
+    return RedirectResponse(github_pr.authorize_url(state, callback_url(request)), status_code=302)
+
+
+@app.get("/auth/callback", include_in_schema=False)
+def auth_callback(request: Request, code: str = "", state: str = ""):
+    with _lock:
+        saved = _oauth_states.pop(state, None)
+    if not saved or saved[1] < time.time() or not code:
+        return RedirectResponse("/?signin=failed", status_code=302)
+    try:
+        token = github_pr.exchange_code(code, callback_url(request))
+        user = github_pr.get_user(token)
+    except AnalysisError:
+        return RedirectResponse("/?signin=failed", status_code=302)
+
+    sid = secrets.token_urlsafe(32)
+    with _lock:
+        _sessions[sid] = {"token": token, "user": user, "expires": time.time() + SESSION_SECONDS}
+    response = RedirectResponse(saved[0], status_code=302)
+    response.set_cookie(SESSION_COOKIE, sid, max_age=SESSION_SECONDS, httponly=True,
+                        secure=is_https(request), samesite="lax", path="/")
+    return response
+
+
+@app.post("/auth/logout", include_in_schema=False)
+def auth_logout(request: Request):
+    require_same_site(request)
+    sid = request.cookies.get(SESSION_COOKIE)
+    with _lock:
+        _sessions.pop(sid or "", None)
+    response = HTMLResponse("", status_code=204)
+    response.delete_cookie(SESSION_COOKIE, path="/")
+    return response
+
+
+@app.get("/api/me")
+def me(request: Request):
+    session = current_session(request)
+    return {
+        "signed_in": bool(session),
+        "user": session["user"] if session else None,
+        "sign_in_available": github_pr.oauth_configured(),
+    }
+
+
+# ---------- AI fixes and pull requests ----------
+
+def store_proposal(proposal: dict) -> None:
+    with _lock:
+        now = time.time()
+        for key in [k for k, v in _proposals.items() if now - v["created"] > PROPOSAL_SECONDS]:
+            _proposals.pop(key, None)
+        _proposals[proposal["id"]] = proposal
+
+
+def get_proposal(proposal_id: str) -> dict:
+    with _lock:
+        proposal = _proposals.get(proposal_id)
+    if not proposal or time.time() - proposal["created"] > PROPOSAL_SECONDS:
+        raise HTTPException(404, "These fixes have expired or the server restarted. Generate them again.")
+    return proposal
+
+
+@app.post("/api/fixes")
+def create_fixes(body: FixRequest, request: Request):
+    """Review the main source files with AI and propose fixes. Nothing is written to GitHub."""
+    try:
+        repo = repository_name(body.repository)
+    except AnalysisError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if not groq_key():
+        raise HTTPException(503, "AI fixes need GROQ_API_KEY on the server.")
+    check_rate_limit(client_ip(request), "fixes", FIX_RATE_LIMIT)
+    try:
+        proposal = fixer.generate_fixes(repo)
+    except AnalysisError as exc:
+        raise HTTPException(502, str(exc)) from exc
+    store_proposal(proposal)
+    return fixer.public_view(proposal)
+
+
+@app.get("/api/fixes/{proposal_id}")
+def read_fixes(proposal_id: str):
+    return fixer.public_view(get_proposal(proposal_id))
+
+
+@app.post("/api/fixes/{proposal_id}/pull-request")
+def create_pull_request(proposal_id: str, body: PullRequestRequest, request: Request):
+    """Commit the chosen fixes to a new branch and open a PR from the signed-in user's account."""
+    require_same_site(request)
+    session = current_session(request)
+    if not session:
+        raise HTTPException(401, "Sign in with GitHub to open a pull request.")
+    proposal = get_proposal(proposal_id)
+    check_rate_limit(client_ip(request), "pr", PR_RATE_LIMIT)
+
+    changes, applied, skipped = fixer.build_changes(proposal, body.finding_ids)
+    if not changes:
+        reasons = "; ".join(reason for _, reason in skipped) or "Select at least one fix that can be applied."
+        raise HTTPException(400, f"Nothing to commit. {reasons}")
+    message, title, pr_body = fixer.pull_request_text(proposal, applied, body.title or "")
+    try:
+        result = github_pr.open_pull_request(session["token"], proposal, changes, message, title, pr_body)
+    except AnalysisError as exc:
+        if getattr(exc, "status", None) == 401:
+            with _lock:
+                _sessions.pop(request.cookies.get(SESSION_COOKIE, ""), None)
+        raise HTTPException(502, str(exc)) from exc
+    return {
+        **result,
+        "title": title,
+        "applied": [f["id"] for f in applied],
+        "skipped": [{"id": fid, "reason": reason} for fid, reason in skipped],
+        "files_changed": sorted(changes),
+    }

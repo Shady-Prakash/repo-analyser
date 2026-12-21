@@ -70,31 +70,48 @@ def repository_name(value: str) -> str:
 GITHUB_API = "https://api.github.com/"
 
 
-def github_request(path: str) -> tuple[object, str]:
-    """GET an API path (relative to api.github.com). Returns (json, Link header)."""
+def github_request(path: str, *, method: str = "GET", body=None,
+                   token: str | None = None) -> tuple[object, str]:
+    """Call the GitHub API (path relative to api.github.com). Returns (json, Link header).
+
+    Reads use the server's GITHUB_TOKEN. Writes pass the signed-in user's token.
+    """
     headers = {
         "Accept": "application/vnd.github+json",
         "User-Agent": "python-repository-analyser",
         "X-GitHub-Api-Version": "2022-11-28",
     }
-    token = os.getenv("GITHUB_TOKEN")
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    request = Request(GITHUB_API + path, headers=headers)
+    auth = token if token is not None else os.getenv("GITHUB_TOKEN")
+    if auth:
+        headers["Authorization"] = f"Bearer {auth}"
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    request = Request(GITHUB_API + path, data=data, headers=headers, method=method)
     try:
-        with urlopen(request, timeout=20) as response:
-            body = response.read()
-            return (json.loads(body) if body else []), response.headers.get("Link", "")
+        with urlopen(request, timeout=30) as response:
+            raw = response.read()
+            return (json.loads(raw) if raw else []), response.headers.get("Link", "")
     except HTTPError as exc:
         reason = {
-            401: "GitHub rejected the server's token.",
+            401: "GitHub rejected the token. Sign in again.",
             403: "Access denied or GitHub API rate limit reached. Try again later.",
             404: "Repository, branch or file not found. Check that it is public.",
             409: "Repository may be empty.",
-            422: "GitHub could not run that search.",
+            422: "GitHub rejected the request.",
             429: "GitHub API rate limit reached. Try again later.",
         }.get(exc.code, "GitHub request failed.")
-        raise AnalysisError(f"GitHub HTTP {exc.code}. {reason}") from exc
+        if method != "GET" or exc.code == 422:
+            try:
+                message = json.loads(exc.read() or b"{}").get("message")
+            except (ValueError, AttributeError, OSError):
+                message = None
+            if message:
+                reason += f" GitHub said: {CONTROL_CHARS.sub('', str(message))[:200]}"
+        error = AnalysisError(f"GitHub HTTP {exc.code}. {reason}")
+        error.status = exc.code
+        raise error from exc
     except (URLError, TimeoutError, OSError, ValueError) as exc:
         raise AnalysisError("Could not reach GitHub. Try again shortly.") from exc
 
@@ -395,12 +412,13 @@ def explain_ai_error(exc: Exception, model: str, key: str = "") -> str:
     detail = str(getattr(exc, "message", "") or exc)
     if key:
         detail = detail.replace(key, "[redacted]")
-    detail = re.sub(r"gsk_[A-Za-z0-9]{8,}", "[redacted]", detail)[:300]
+    detail = re.sub(r"gsk_[A-Za-z0-9]{8,}", "[redacted]", detail)
+    detail = re.sub(r"org_[A-Za-z0-9]+", "[your organisation]", detail)[:300]
     advice = {
         401: "Groq rejected the API key. Create a new key at console.groq.com/keys and update GROQ_API_KEY.",
         403: "This key is not allowed to use that model. Check your Groq account and the model name.",
         404: f"Groq has no model called '{model}'. Set GROQ_MODEL to an id from console.groq.com/docs/models, or remove it to use {DEFAULT_MODEL}.",
-        413: "The request was too large for this model. Turn off 'Read key files' and try again.",
+        413: "The request was too large for this model or for your Groq plan's per-minute token limit. Try again in a minute, or send less code.",
         429: "Groq's rate limit or daily quota was reached. Wait a minute and try again.",
     }.get(status)
     if advice is None and name in ("APIConnectionError", "APITimeoutError"):

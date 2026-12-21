@@ -1,0 +1,133 @@
+"""GitHub sign-in (OAuth) and opening a pull request from the signed-in user's account.
+
+Everything goes through GitHub's REST API, so no git clone is needed:
+fork if needed -> create a tree and commit -> create a branch -> open the pull request.
+"""
+from __future__ import annotations
+
+import json
+import os
+import time
+from datetime import datetime, timezone
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+from analyser import AnalysisError, github_request
+
+AUTHORIZE_URL = "https://github.com/login/oauth/authorize"
+TOKEN_URL = "https://github.com/login/oauth/access_token"
+# public_repo: create forks, branches, commits and pull requests on public repositories.
+OAUTH_SCOPE = "public_repo"
+FORK_WAIT_SECONDS = 40
+
+
+def oauth_configured() -> bool:
+    return bool(os.getenv("GITHUB_CLIENT_ID") and os.getenv("GITHUB_CLIENT_SECRET"))
+
+
+def authorize_url(state: str, redirect_uri: str) -> str:
+    return AUTHORIZE_URL + "?" + urlencode({
+        "client_id": os.getenv("GITHUB_CLIENT_ID", ""),
+        "redirect_uri": redirect_uri,
+        "scope": OAUTH_SCOPE,
+        "state": state,
+        "allow_signup": "true",
+    })
+
+
+def exchange_code(code: str, redirect_uri: str) -> str:
+    """Swap the one-time code from GitHub's redirect for an access token."""
+    data = urlencode({
+        "client_id": os.getenv("GITHUB_CLIENT_ID", ""),
+        "client_secret": os.getenv("GITHUB_CLIENT_SECRET", ""),
+        "code": code,
+        "redirect_uri": redirect_uri,
+    }).encode()
+    request = Request(TOKEN_URL, data=data, method="POST",
+                      headers={"Accept": "application/json", "User-Agent": "python-repository-analyser"})
+    try:
+        with urlopen(request, timeout=20) as response:
+            payload = json.load(response)
+    except (HTTPError, URLError, TimeoutError, OSError, ValueError) as exc:
+        raise AnalysisError("Could not finish signing in with GitHub. Try again.") from exc
+    token = payload.get("access_token")
+    if not token:
+        raise AnalysisError("GitHub sign-in was not completed. Try again.")
+    return token
+
+
+def get_user(token: str) -> dict:
+    user, _ = github_request("user", token=token)
+    return {"login": user.get("login"), "avatar_url": user.get("avatar_url"), "url": user.get("html_url")}
+
+
+def _wait_for_fork(full_name: str, token: str) -> None:
+    deadline = time.monotonic() + FORK_WAIT_SECONDS
+    while True:
+        try:
+            github_request(f"repos/{full_name}/commits?per_page=1", token=token)
+            return
+        except AnalysisError:
+            if time.monotonic() > deadline:
+                raise AnalysisError("GitHub is still creating your fork. Wait a minute and try again.")
+            time.sleep(2)
+
+
+def _create_branch(target: str, branch: str, commit_sha: str, token: str) -> str:
+    for attempt in range(5):
+        name = branch if attempt == 0 else f"{branch}-{attempt + 1}"
+        try:
+            github_request(f"repos/{target}/git/refs", method="POST", token=token,
+                           body={"ref": f"refs/heads/{name}", "sha": commit_sha})
+            return name
+        except AnalysisError as exc:
+            if getattr(exc, "status", None) != 422:  # 422: the branch name is taken
+                raise
+    raise AnalysisError("Could not create a branch name. Try again.")
+
+
+def open_pull_request(token: str, proposal: dict, changes: dict, commit_message: str,
+                      title: str, body: str) -> dict:
+    """Commit `changes` on a new branch and open a pull request against the repository."""
+    if not changes:
+        raise AnalysisError("No changes to commit.")
+    repo, base_branch, base_sha = proposal["repository"], proposal["branch"], proposal["base_sha"]
+    user = get_user(token)
+    login = user["login"]
+
+    info, _ = github_request(f"repos/{repo}", token=token)
+    can_push = bool((info.get("permissions") or {}).get("push"))
+
+    target, forked = repo, False
+    if not can_push:
+        fork, _ = github_request(f"repos/{repo}/forks", method="POST", token=token,
+                                 body={"default_branch_only": True})
+        target, forked = fork["full_name"], True
+        _wait_for_fork(target, token)
+        try:  # make sure the fork has the commit we built the fixes on
+            github_request(f"repos/{target}/merge-upstream", method="POST", token=token,
+                           body={"branch": base_branch})
+        except AnalysisError:
+            pass
+
+    base_commit, _ = github_request(f"repos/{target}/git/commits/{base_sha}", token=token)
+    tree, _ = github_request(f"repos/{target}/git/trees", method="POST", token=token, body={
+        "base_tree": base_commit["tree"]["sha"],
+        "tree": [{"path": path, "mode": proposal["modes"].get(path, "100644"),
+                  "type": "blob", "content": content} for path, content in sorted(changes.items())],
+    })
+    commit, _ = github_request(f"repos/{target}/git/commits", method="POST", token=token, body={
+        "message": commit_message, "tree": tree["sha"], "parents": [base_sha],
+    })
+
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    branch = _create_branch(target, f"repo-analyser/fixes-{stamp}", commit["sha"], token)
+
+    pr, _ = github_request(f"repos/{repo}/pulls", method="POST", token=token, body={
+        "title": title, "body": body, "base": base_branch,
+        "head": f"{login}:{branch}" if forked else branch,
+        "maintainer_can_modify": True,
+    })
+    return {"url": pr["html_url"], "number": pr["number"], "branch": branch,
+            "head_repository": target, "forked": forked, "commit": commit["sha"]}

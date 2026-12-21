@@ -407,10 +407,13 @@ function render(report) {
 
   $("r-json").textContent = JSON.stringify(report, null, 2);
 
+  if (fixState.repo !== f.repository) resetFix(f.repository);
+
   show("result");
   selectTab(report.ai_ok ? "tab-review" : "tab-overview", false);
   $("r-title").focus({ preventScroll: true });
   $("result").scrollIntoView({ block: "start" });
+  restorePendingFix(f.repository);
 }
 
 /* ---------- issues and pull requests ---------- */
@@ -773,11 +776,354 @@ $("copy-review").addEventListener("click", () => copyText(lastReport.review, "Re
 $("download-md").addEventListener("click", () =>
   downloadFile(`${fileStem()}-review.md`, `# ${lastReport.facts.repository}\n\n${lastReport.review}\n`, "text/markdown"));
 
+/* ---------- GitHub sign-in ---------- */
+
+const GITHUB_ICON = '<svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>';
+const PENDING_FIX_KEY = "repo-analyser.pending-fix";
+let serverConfig = {};
+let account = { signed_in: false, user: null, sign_in_available: false };
+
+function signInUrl() {
+  const url = new URL(location.href);
+  if (lastReport) url.searchParams.set("repo", lastReport.facts.repository);
+  if (fixState.proposal) url.searchParams.set("tab", "fix");
+  url.searchParams.delete("signin");
+  return `/auth/login?next=${encodeURIComponent(url.pathname + url.search)}`;
+}
+
+function rememberPendingFix() {
+  if (!fixState.proposal) return;
+  try {
+    sessionStorage.setItem(PENDING_FIX_KEY, JSON.stringify({
+      id: fixState.proposal.id,
+      repo: fixState.proposal.repository,
+      selected: [...fixState.selected],
+      title: $("pr-title").value,
+    }));
+  } catch { /* private mode: they'll just regenerate */ }
+}
+
+function renderAccount() {
+  const box = $("account");
+  if (account.signed_in && account.user) {
+    const u = account.user;
+    const avatar = /^https:\/\/avatars\.githubusercontent\.com\//.test(u.avatar_url || "")
+      ? `<img src="${escapeHtml(u.avatar_url)}" alt="">` : "";
+    box.innerHTML = `${avatar}<a class="who" href="https://github.com/${encodeURIComponent(u.login)}" target="_blank" rel="noopener noreferrer">${escapeHtml(u.login)}</a>
+      <button type="button" id="sign-out" class="linkish">Sign out</button>`;
+    $("sign-out").addEventListener("click", async () => {
+      await fetch("/auth/logout", { method: "POST", headers: { "X-Requested-With": "repo-analyser" } }).catch(() => {});
+      account = { ...account, signed_in: false, user: null };
+      renderAccount();
+      renderPrBox();
+      toast("Signed out");
+    });
+  } else if (account.sign_in_available) {
+    box.innerHTML = `<a id="sign-in" class="ghost signin-btn" href="/auth/login">${GITHUB_ICON} Sign in</a>`;
+    $("sign-in").addEventListener("click", (e) => {
+      e.preventDefault();
+      rememberPendingFix();
+      location.href = signInUrl();
+    });
+  } else {
+    box.innerHTML = "";
+  }
+}
+
+async function loadAccount() {
+  try {
+    account = await fetch("/api/me").then((r) => r.json());
+  } catch { /* stay signed out */ }
+  renderAccount();
+}
+
+/* ---------- Fix with AI ---------- */
+
+const fixState = { repo: null, proposal: null, selected: new Set(), busy: false, timers: [] };
+
+function fixSection(name) {
+  for (const id of ["fix-intro", "fix-loading", "fix-error", "fix-results"]) $(id).hidden = id !== name;
+}
+
+function resetFix(repo) {
+  fixState.repo = repo;
+  fixState.proposal = null;
+  fixState.selected = new Set();
+  $("count-fix").textContent = "";
+  $("pr-result").hidden = true;
+  $("pr-steps").hidden = true;
+  fixSection("fix-intro");
+  const unavailable = $("fix-unavailable");
+  if (serverConfig.fixes_available === false) {
+    $("fix-start").disabled = true;
+    unavailable.hidden = false;
+    unavailable.textContent = "AI fixes are off on this server: it needs GROQ_API_KEY.";
+  } else {
+    $("fix-start").disabled = false;
+    unavailable.hidden = true;
+  }
+}
+
+function runSteps(listId, steps, elapsedId) {
+  clearFixTimers();
+  const list = $(listId);
+  list.hidden = false;
+  list.innerHTML = steps.map(([label]) => `<li>${escapeHtml(label)}</li>`).join("");
+  const items = [...list.children];
+  steps.forEach(([, at], idx) => {
+    fixState.timers.push(setTimeout(() => items.forEach((li, j) => {
+      li.classList.toggle("done", j < idx);
+      li.classList.toggle("active", j === idx);
+    }), at));
+  });
+  if (elapsedId) {
+    const began = Date.now();
+    $(elapsedId).textContent = "0";
+    fixState.timers.push(setInterval(() => { $(elapsedId).textContent = Math.round((Date.now() - began) / 1000); }, 500));
+  }
+}
+
+function clearFixTimers() {
+  fixState.timers.forEach((t) => { clearTimeout(t); clearInterval(t); });
+  fixState.timers = [];
+}
+
+async function startFixes() {
+  if (!lastReport || fixState.busy) return;
+  const repo = lastReport.facts.repository;
+  fixState.busy = true;
+  fixSection("fix-loading");
+  runSteps("fix-steps", [
+    ["Reading the main source files", 0],
+    ["Reviewing the code with AI", 2500],
+    ["Checking each suggested fix applies cleanly", 25000],
+  ], "fix-elapsed");
+  try {
+    const response = await fetch("/api/fixes", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ repository: repo }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (fixState.repo !== repo) return;
+    if (!response.ok) throw new Error(typeof data.detail === "string" ? data.detail : "Could not review the code.");
+    showFixes(data);
+  } catch (err) {
+    if (fixState.repo !== repo) return;
+    $("fix-error-text").textContent = err.message || "Could not review the code.";
+    fixSection("fix-error");
+  } finally {
+    clearFixTimers();
+    fixState.busy = false;
+  }
+}
+
+function diffHtml(diff) {
+  return diff.split("\n").map((line) => {
+    const cls = line.startsWith("+++") || line.startsWith("---") ? "meta"
+      : line.startsWith("@@") ? "hunk" : line.startsWith("+") ? "add" : line.startsWith("-") ? "del" : "";
+    return `<span class="${cls}">${escapeHtml(line) || " "}</span>`;
+  }).join("");
+}
+
+function fileLink(proposal, f) {
+  const path = f.file.split("/").map(encodeURIComponent).join("/");
+  return `https://github.com/${proposal.repository}/blob/${proposal.base_sha}/${path}${f.line ? `#L${f.line}` : ""}`;
+}
+
+function showFixes(proposal, selected = null, title = "") {
+  fixState.proposal = proposal;
+  const ready = proposal.findings.filter((f) => f.status === "ready");
+  fixState.selected = new Set(selected ? selected.filter((id) => ready.some((f) => f.id === id)) : ready.map((f) => f.id));
+
+  $("fix-summary").textContent = proposal.summary || (proposal.findings.length ? "" : "No problems found.");
+  const bySev = (s) => proposal.findings.filter((f) => f.severity === s).length;
+  $("fix-stats").innerHTML = [
+    ["high", bySev("high")], ["medium", bySev("medium")], ["low", bySev("low")],
+  ].filter(([, n]) => n).map(([s, n]) => `<span class="sev ${s}">${n} ${s}</span>`).join("")
+    + (ready.length ? `<span class="badge good">${ready.length} with a fix</span>` : "");
+  $("fix-files").textContent = `Reviewed ${proposal.files_reviewed.length} file${proposal.files_reviewed.length === 1 ? "" : "s"}: ${proposal.files_reviewed.join(", ")} · ${proposal.model}`;
+  $("count-fix").textContent = proposal.findings.length ? String(proposal.findings.length) : "0";
+
+  $("fix-list").innerHTML = proposal.findings.length ? proposal.findings.map((f) => {
+    const fixable = f.status === "ready";
+    const where = `${escapeHtml(f.file)}${f.line ? `:${f.line}` : ""}`;
+    return `<li class="finding${fixable ? "" : " no-fix"}">
+      <label class="finding-head">
+        <input type="checkbox" data-id="${escapeHtml(f.id)}" ${fixable ? "" : "disabled"} ${fixState.selected.has(f.id) ? "checked" : ""}
+          aria-label="Include fix: ${escapeHtml(f.title)}">
+        <span class="finding-title">
+          <span class="sev ${escapeHtml(f.severity)}">${escapeHtml(f.severity)}</span>
+          <span class="cat">${escapeHtml(f.category)}</span>
+          <strong>${escapeHtml(f.title)}</strong>
+        </span>
+      </label>
+      <div class="finding-body">
+        <p class="where"><a href="${escapeHtml(fileLink(proposal, f))}" target="_blank" rel="noopener noreferrer"><code>${where}</code> ↗</a></p>
+        ${f.detail ? `<p>${escapeHtml(f.detail)}</p>` : ""}
+        ${fixable
+          ? `<details><summary>View change</summary><pre class="diff">${diffHtml(f.diff)}</pre></details>`
+          : `<p class="no-fix-note">No automatic fix: ${escapeHtml(f.reason || "fix this one by hand.")}</p>`}
+      </div>
+    </li>`;
+  }).join("") : '<li class="empty">No bugs, security issues or quality problems were found in the reviewed files. 🎉</li>';
+
+  $("pr-box").hidden = ready.length === 0;
+  $("pr-title").value = title || "";
+  $("pr-title").placeholder = defaultPrTitle();
+  $("pr-result").hidden = true;
+  $("pr-steps").hidden = true;
+  updateSelection();
+  renderPrBox();
+  fixSection("fix-results");
+}
+
+function defaultPrTitle() {
+  const chosen = (fixState.proposal?.findings || []).filter((f) => fixState.selected.has(f.id));
+  const n = (c) => chosen.filter((f) => f.category === c).length;
+  const parts = [[n("security"), "security fix"], [n("bug"), "bug fix"], [n("quality"), "quality improvement"]]
+    .filter(([k]) => k).map(([k, w]) => `${k} ${w}${k === 1 ? "" : "s"}`);
+  return parts.length ? `Fix ${parts.join(", ")}` : "Code fixes";
+}
+
+function updateSelection() {
+  const chosen = (fixState.proposal?.findings || []).filter((f) => fixState.selected.has(f.id));
+  const files = new Set(chosen.map((f) => f.file));
+  $("fix-selected").textContent = chosen.length
+    ? `${chosen.length} fix${chosen.length === 1 ? "" : "es"} selected in ${files.size} file${files.size === 1 ? "" : "s"}`
+    : "No fixes selected";
+  $("pr-title").placeholder = defaultPrTitle();
+  renderPrBox();
+}
+
+function renderPrBox() {
+  if (!fixState.proposal) return;
+  const signIn = $("pr-signin");
+  const open = $("pr-open");
+  const hint = $("pr-hint");
+  const count = fixState.selected.size;
+  if (!account.sign_in_available) {
+    signIn.hidden = true; open.hidden = true;
+    hint.textContent = "GitHub sign-in isn't set up on this server, so pull requests can't be opened from here.";
+    return;
+  }
+  if (!account.signed_in) {
+    signIn.hidden = false; open.hidden = true;
+    signIn.innerHTML = `${GITHUB_ICON} Sign in with GitHub to continue`;
+    signIn.href = "#";
+    hint.textContent = "Your selection is kept while you sign in.";
+    return;
+  }
+  signIn.hidden = true; open.hidden = false;
+  open.disabled = count === 0 || fixState.busy;
+  open.innerHTML = `${GITHUB_ICON} Open pull request${count ? ` with ${count} fix${count === 1 ? "" : "es"}` : ""}`;
+  hint.textContent = count ? `As ${account.user.login}` : "Select at least one fix.";
+}
+
+async function openPullRequest() {
+  const proposal = fixState.proposal;
+  if (!proposal || fixState.busy || fixState.selected.size === 0) return;
+  fixState.busy = true;
+  renderPrBox();
+  $("pr-result").hidden = true;
+  runSteps("pr-steps", [
+    ["Checking your access to the repository", 0],
+    ["Forking it to your account if needed", 1500],
+    ["Committing the fixes to a new branch", 6000],
+    ["Opening the pull request", 9000],
+  ]);
+  try {
+    const response = await fetch(`/api/fixes/${encodeURIComponent(proposal.id)}/pull-request`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Requested-With": "repo-analyser" },
+      body: JSON.stringify({ finding_ids: [...fixState.selected], title: $("pr-title").value.trim() || null }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (response.status === 401) {
+      account = { ...account, signed_in: false, user: null };
+      renderAccount();
+      throw new Error("Your GitHub sign-in expired. Sign in again; your selection is kept.");
+    }
+    if (!response.ok) throw new Error(typeof data.detail === "string" ? data.detail : "Could not open the pull request.");
+    try { sessionStorage.removeItem(PENDING_FIX_KEY); } catch { /* ignore */ }
+    const safeUrl = /^https:\/\/github\.com\//.test(data.url || "") ? data.url : "#";
+    const skipped = (data.skipped || []).map((s) => `<li>${escapeHtml(s.id)}: ${escapeHtml(s.reason)}</li>`).join("");
+    $("pr-result").innerHTML = `<div class="pr-success">
+      <span class="tick" aria-hidden="true">✓</span>
+      <div>
+        <h4>Pull request #${escapeHtml(data.number)} opened</h4>
+        <p>${escapeHtml(data.title)}</p>
+        <p class="muted small">Branch <code>${escapeHtml(data.branch)}</code>${data.forked ? ` on your fork <code>${escapeHtml(data.head_repository)}</code>` : ""} · ${data.files_changed.length} file${data.files_changed.length === 1 ? "" : "s"} changed</p>
+        ${skipped ? `<p class="small">Left out:</p><ul class="small">${skipped}</ul>` : ""}
+        <p><a class="primary small-btn" href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">View pull request ↗</a></p>
+      </div>
+    </div>`;
+    $("pr-result").hidden = false;
+    $("pr-steps").hidden = true;
+    toast("Pull request opened");
+  } catch (err) {
+    $("pr-steps").hidden = true;
+    $("pr-result").innerHTML = `<p class="fix-error">${escapeHtml(err.message)}</p>`;
+    $("pr-result").hidden = false;
+  } finally {
+    clearFixTimers();
+    fixState.busy = false;
+    renderPrBox();
+  }
+}
+
+async function restorePendingFix(repo) {
+  let pending = null;
+  try { pending = JSON.parse(sessionStorage.getItem(PENDING_FIX_KEY) || "null"); } catch { /* ignore */ }
+  const wantsFixTab = new URLSearchParams(location.search).get("tab") === "fix";
+  if (pending && pending.repo?.toLowerCase() === repo.toLowerCase()) {
+    try {
+      const response = await fetch(`/api/fixes/${encodeURIComponent(pending.id)}`);
+      if (response.ok && fixState.repo === repo) {
+        showFixes(await response.json(), pending.selected, pending.title);
+        selectTab("tab-fix", false);
+        $("pr-box").scrollIntoView({ block: "center" });
+        return;
+      }
+      toast("Those fixes expired. Run the review again.");
+    } catch { /* fall through */ }
+    try { sessionStorage.removeItem(PENDING_FIX_KEY); } catch { /* ignore */ }
+  }
+  if (wantsFixTab) selectTab("tab-fix", false);
+}
+
+$("fix-start").addEventListener("click", startFixes);
+$("fix-retry").addEventListener("click", startFixes);
+$("fix-restart").addEventListener("click", startFixes);
+$("fix-list").addEventListener("change", (e) => {
+  const box = e.target.closest('input[type="checkbox"][data-id]');
+  if (!box) return;
+  if (box.checked) fixState.selected.add(box.dataset.id); else fixState.selected.delete(box.dataset.id);
+  updateSelection();
+});
+$("fix-select-all").addEventListener("click", () => {
+  fixState.proposal?.findings.filter((f) => f.status === "ready").forEach((f) => fixState.selected.add(f.id));
+  $("fix-list").querySelectorAll("input[data-id]:not(:disabled)").forEach((b) => { b.checked = true; });
+  updateSelection();
+});
+$("fix-select-none").addEventListener("click", () => {
+  fixState.selected.clear();
+  $("fix-list").querySelectorAll("input[data-id]").forEach((b) => { b.checked = false; });
+  updateSelection();
+});
+$("pr-signin").addEventListener("click", (e) => {
+  e.preventDefault();
+  rememberPendingFix();
+  location.href = signInUrl();
+});
+$("pr-open").addEventListener("click", openPullRequest);
+
 /* ---------- boot ---------- */
 
 async function loadConfig() {
   try {
     const cfg = await fetch("/api/config").then((r) => r.json());
+    serverConfig = cfg;
     $("cache-min").textContent = cfg.cache_minutes;
     if (!cfg.ai_available) {
       els.useAi.checked = false;
@@ -788,7 +1134,9 @@ async function loadConfig() {
 }
 
 renderChips();
-loadConfig().then(() => {
-  const preset = new URLSearchParams(location.search).get("repo");
+Promise.all([loadConfig(), loadAccount()]).then(() => {
+  const params = new URLSearchParams(location.search);
+  if (params.get("signin") === "failed") toast("GitHub sign-in didn't complete. Try again.");
+  const preset = params.get("repo");
   if (preset) { els.repo.value = preset; start(); }
 });

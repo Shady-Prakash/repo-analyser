@@ -16,7 +16,10 @@
       <span class="logo" aria-hidden="true"></span>
       Repo Analyser
     </a>
-    <a class="toplink" href="/api/docs">API</a>
+    <div class="top-right">
+      <a class="toplink" href="/api/docs">API</a>
+      <div id="account" class="account"></div>
+    </div>
   </nav>
 
   <main id="main">
@@ -110,6 +113,7 @@
       <div class="tabs" role="tablist" aria-label="Report sections">
         <button role="tab" id="tab-overview" aria-controls="pane-overview" aria-selected="true">Overview</button>
         <button role="tab" id="tab-review" aria-controls="pane-review" aria-selected="false" tabindex="-1">AI review</button>
+        <button role="tab" id="tab-fix" aria-controls="pane-fix" aria-selected="false" tabindex="-1">Fix with AI <span id="count-fix" class="count"></span></button>
         <button role="tab" id="tab-issues" aria-controls="pane-issues" aria-selected="false" tabindex="-1">Issues <span id="count-issues" class="count"></span></button>
         <button role="tab" id="tab-pulls" aria-controls="pane-pulls" aria-selected="false" tabindex="-1">Pull requests <span id="count-pulls" class="count"></span></button>
         <button role="tab" id="tab-actions" aria-controls="pane-actions" aria-selected="false" tabindex="-1">Actions <span id="count-actions" class="count"></span></button>
@@ -143,6 +147,75 @@
         </div>
         <article id="r-review" class="review"></article>
         <p class="muted small disclaimer">AI output can be wrong. Check claims against the cited files.</p>
+      </div>
+
+      <div id="pane-fix" role="tabpanel" aria-labelledby="tab-fix" class="panel" hidden>
+        <section id="fix-intro" class="fix-intro">
+          <h3>Find and fix issues with AI</h3>
+          <p class="muted">The AI reviews the main source files for bugs, security vulnerabilities and
+            code quality problems, and suggests small fixes. You choose which fixes to keep, then Repo Analyser
+            opens a pull request from your GitHub account for the maintainers to review and merge.</p>
+          <ol class="flow">
+            <li><span>1</span>Analyse the code</li>
+            <li><span>2</span>Review each change</li>
+            <li><span>3</span>Open a pull request</li>
+          </ol>
+          <button type="button" id="fix-start" class="primary">Find issues and suggest fixes</button>
+          <p id="fix-unavailable" class="notice" hidden></p>
+        </section>
+
+        <section id="fix-loading" hidden aria-live="polite" aria-busy="true">
+          <div class="loading-head">
+            <div>
+              <h3>Reviewing the code</h3>
+              <p class="muted small"><span id="fix-elapsed">0</span>s elapsed · usually under a minute</p>
+            </div>
+          </div>
+          <ol id="fix-steps" class="steps"></ol>
+        </section>
+
+        <section id="fix-error" class="fix-error" hidden role="alert">
+          <p id="fix-error-text"></p>
+          <button type="button" id="fix-retry" class="ghost">Try again</button>
+        </section>
+
+        <section id="fix-results" hidden>
+          <div class="pane-head">
+            <div>
+              <h3>Findings</h3>
+              <p id="fix-summary" class="fix-summary"></p>
+              <div id="fix-stats" class="badges"></div>
+              <p id="fix-files" class="muted small"></p>
+            </div>
+            <div class="actions">
+              <button type="button" id="fix-restart" class="ghost">Run again</button>
+            </div>
+          </div>
+
+          <div class="fix-toolbar">
+            <span id="fix-selected" class="muted small"></span>
+            <span class="toolbar-links">
+              <button type="button" id="fix-select-all" class="linkish">Select all fixable</button>
+              <button type="button" id="fix-select-none" class="linkish">Clear selection</button>
+            </span>
+          </div>
+          <ul id="fix-list" class="findings"></ul>
+
+          <div id="pr-box" class="pr-box">
+            <h3>Open a pull request</h3>
+            <label for="pr-title" class="field-label">Title</label>
+            <input id="pr-title" type="text" class="text-input" maxlength="120" autocomplete="off">
+            <p class="muted small">Opened from your GitHub account. If you can't push to this repository,
+              it's forked to your account first. Nothing is merged: the maintainers review it.</p>
+            <div class="pr-actions">
+              <a id="pr-signin" class="primary" hidden>Sign in with GitHub to continue</a>
+              <button type="button" id="pr-open" class="primary" hidden>Open pull request</button>
+              <span id="pr-hint" class="muted small"></span>
+            </div>
+            <ol id="pr-steps" class="steps" hidden aria-live="polite"></ol>
+            <div id="pr-result" hidden></div>
+          </div>
+        </section>
       </div>
 
       <div id="pane-issues" role="tabpanel" aria-labelledby="tab-issues" class="panel" hidden>

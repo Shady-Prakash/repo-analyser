@@ -8,6 +8,9 @@ After each analysis the page has these tabs:
 
 - **Overview**: headline stats, a health checklist and file types.
 - **AI review**: the Groq review, with copy, download and *Post as issue* buttons.
+- **Fix with AI**: finds bugs, security vulnerabilities and code quality problems in the
+  main source files, suggests small fixes you can review as diffs, and opens a pull request
+  with the fixes you pick (see below).
 - **Issues** and **Pull requests**: the 10 most recently updated open ones, with
   *New issue* and *Open a PR* buttons that open GitHub's own forms.
 - **Actions**: every GitHub Actions workflow and the result of its latest run.
@@ -74,6 +77,46 @@ Render's free web service builds straight from your GitHub repository, gives you
 - Free instances have 512 MB RAM and a monthly allowance of free instance hours; check Render's pricing page for current limits.
 - The in-memory cache and rate limit reset when the service restarts or sleeps.
 
+## Fix with AI and open a pull request
+
+1. **Analyse** a repository, open the **Fix with AI** tab and click *Find issues and suggest fixes*.
+   The AI reads a few of the main source files (entry points first) and reports findings by
+   severity (high, medium, low) and kind (security, bug, quality).
+2. **Review** each suggested change as a diff and untick any you don't want. Every fix is an
+   exact text replacement that must match the file once; fixes that don't match, or that touch
+   the same lines as another selected fix, are left out instead of guessed at.
+3. **Open a pull request.** Sign in with GitHub. Repo Analyser creates a branch named
+   `repo-analyser/fixes-<date>`, commits the selected fixes, and opens a pull request from your
+   account. If you can't push to the repository, it forks it to your account first. Nothing is
+   merged: the maintainers review it.
+
+Nothing is written to GitHub until you click *Open pull request*. The fixes are rebuilt on the
+server from what the AI returned, so the browser can't change what gets committed.
+
+### GitHub sign-in (needed for opening pull requests)
+
+Create a GitHub OAuth app at https://github.com/settings/applications/new:
+
+| Field | Local | Render |
+| --- | --- | --- |
+| Homepage URL | `http://127.0.0.1:8000` | `https://<your-app>.onrender.com` |
+| Authorization callback URL | `http://127.0.0.1:8000/auth/callback` | `https://<your-app>.onrender.com/auth/callback` |
+
+An OAuth app has one callback URL, so make one app for local use and one for Render. Click
+**Generate a new client secret**, then set `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` and
+`PUBLIC_URL` in `.env` (local) or the service's **Environment** settings (Render).
+
+The app asks for the `public_repo` scope: enough to fork public repositories and open pull
+requests, and nothing on private ones. Sign-ins are kept in the server's memory for 8 hours and
+are lost when the server restarts or the free Render instance sleeps; just sign in again.
+
+### Groq limits
+
+Groq's free plan allows about 8,000 tokens per minute for `openai/gpt-oss-120b`, counting the
+code sent and the answer. The defaults (up to 4 files, 11 KB of code) fit that, and leave time
+for about one review per minute. On a paid plan, raise `FIX_MAX_FILES`, `FIX_MAX_FILE_BYTES`,
+`FIX_MAX_TOTAL_BYTES` and `FIX_MAX_OUTPUT_TOKENS`.
+
 ## Settings (environment variables)
 
 | Variable | Default | Purpose |
@@ -83,6 +126,10 @@ Render's free web service builds straight from your GitHub repository, gives you
 | `GITHUB_TOKEN` | none | Raises the GitHub API limit from 60 to 5,000 requests per hour. |
 | `RATE_LIMIT_PER_MINUTE` | `5` | Analyses per visitor IP per minute, to protect your Groq quota. |
 | `CACHE_SECONDS` | `600` | How long a result is reused for the same repository. |
+| `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | none | GitHub OAuth app, for signing in to open pull requests. |
+| `PUBLIC_URL` | from the request | The site's address, used for the GitHub sign-in callback. |
+| `FIX_RATE_LIMIT_PER_MINUTE` | `3` | AI fix reviews per visitor IP per minute. |
+| `PR_RATE_LIMIT_PER_MINUTE` | `3` | Pull requests per visitor IP per minute. |
 
 ## Security notes
 

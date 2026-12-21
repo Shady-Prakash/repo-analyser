@@ -17,3 +17,9 @@ services:
         sync: false   # Render asks you for this value; it is never stored in Git
       - key: GITHUB_TOKEN
         sync: false   # optional
+      - key: GITHUB_CLIENT_ID
+        sync: false   # GitHub OAuth app, for opening pull requests
+      - key: GITHUB_CLIENT_SECRET
+        sync: false
+      - key: PUBLIC_URL
+        sync: false   # e.g. https://repo-analyser-j9xb.onrender.com
