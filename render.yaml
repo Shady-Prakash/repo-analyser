@@ -22,4 +22,4 @@ services:
       - key: GITHUB_CLIENT_SECRET
         sync: false
       - key: PUBLIC_URL
-        sync: false   # e.g. https://repo-analyser-j9xb.onrender.com
+        value: https://repo-analyser-j9xb.onrender.com   # the GitHub sign-in callback is built from this

@@ -99,12 +99,13 @@ Create a GitHub OAuth app at https://github.com/settings/applications/new:
 
 | Field | Local | Render |
 | --- | --- | --- |
-| Homepage URL | `http://127.0.0.1:8000` | `https://<your-app>.onrender.com` |
-| Authorization callback URL | `http://127.0.0.1:8000/auth/callback` | `https://<your-app>.onrender.com/auth/callback` |
+| Homepage URL | `http://127.0.0.1:8000` | `https://repo-analyser-j9xb.onrender.com` |
+| Authorization callback URL | `http://127.0.0.1:8000/auth/callback` | `https://repo-analyser-j9xb.onrender.com/auth/callback` |
 
 An OAuth app has one callback URL, so make one app for local use and one for Render. Click
 **Generate a new client secret**, then set `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` and
 `PUBLIC_URL` in `.env` (local) or the service's **Environment** settings (Render).
+The live site is https://repo-analyser-j9xb.onrender.com, so its OAuth app uses `https://repo-analyser-j9xb.onrender.com/auth/callback`.
 
 The app asks for the `public_repo` scope: enough to fork public repositories and open pull
 requests, and nothing on private ones. Sign-ins are kept in the server's memory for 8 hours and
@@ -127,7 +128,7 @@ for about one review per minute. On a paid plan, raise `FIX_MAX_FILES`, `FIX_MAX
 | `RATE_LIMIT_PER_MINUTE` | `5` | Analyses per visitor IP per minute, to protect your Groq quota. |
 | `CACHE_SECONDS` | `600` | How long a result is reused for the same repository. |
 | `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | none | GitHub OAuth app, for signing in to open pull requests. |
-| `PUBLIC_URL` | from the request | The site's address, used for the GitHub sign-in callback. |
+| `PUBLIC_URL` | `https://repo-analyser-j9xb.onrender.com` (in `render.yaml`) | The site's address, used for the GitHub sign-in callback. |
 | `FIX_RATE_LIMIT_PER_MINUTE` | `3` | AI fix reviews per visitor IP per minute. |
 | `PR_RATE_LIMIT_PER_MINUTE` | `3` | Pull requests per visitor IP per minute. |
 

@@ -13,6 +13,13 @@ from getpass import getpass
 from pathlib import Path
 
 ENV = Path(__file__).with_name(".env")
+LIVE_URL = "https://repo-analyser-j9xb.onrender.com"
+
+
+def current_public_url(text: str) -> str:
+    match = re.search(r"^PUBLIC_URL=(.+)$", text, re.M)
+    value = match.group(1).strip().strip("'\"").rstrip("/") if match else ""
+    return value or LIVE_URL
 
 
 def set_values(text: str, values: dict) -> str:
@@ -27,10 +34,16 @@ def set_values(text: str, values: dict) -> str:
 
 
 def main() -> int:
+    text = ENV.read_text(encoding="utf-8") if ENV.exists() else ""
+    default_url = current_public_url(text)
     print("GitHub sign-in setup for Repo Analyser\n")
-    print("1. Open https://github.com/settings/applications/new")
-    print("2. Homepage URL:                http://127.0.0.1:8000")
-    print("   Authorization callback URL:  http://127.0.0.1:8000/auth/callback")
+    public_url = input(f"Site address [{default_url}]: ").strip().rstrip("/") or default_url
+    if not re.fullmatch(r"https?://[^\s/]+", public_url):
+        print("Use just the address, e.g. https://repo-analyser-j9xb.onrender.com. Nothing was saved.")
+        return 1
+    print("\n1. Open https://github.com/settings/applications/new (or edit your existing app)")
+    print(f"2. Homepage URL:                {public_url}")
+    print(f"   Authorization callback URL:  {public_url}/auth/callback")
     print("3. Click 'Register application', then 'Generate a new client secret'.\n")
 
     client_id = input("Client ID: ").strip()
@@ -41,9 +54,7 @@ def main() -> int:
     if not re.fullmatch(r"[A-Za-z0-9]{20,80}", secret):
         print("That doesn't look like a client secret (40 letters and numbers). Nothing was saved.")
         return 1
-    public_url = input("Site address [http://127.0.0.1:8000]: ").strip().rstrip("/") or "http://127.0.0.1:8000"
 
-    text = ENV.read_text(encoding="utf-8") if ENV.exists() else ""
     ENV.write_text(set_values(text, {
         "GITHUB_CLIENT_ID": client_id,
         "GITHUB_CLIENT_SECRET": secret,
