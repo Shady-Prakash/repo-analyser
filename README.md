@@ -4,6 +4,16 @@ A small web app that reads a **public** GitHub repository and reports its struct
 tests, CI workflows, manifests and dependencies, plus an AI code review from
 [Groq](https://console.groq.com) (free tier).
 
+After each analysis the page has these tabs:
+
+- **Overview**: headline stats, a health checklist and file types.
+- **AI review**: the Groq review, with copy, download and *Post as issue* buttons.
+- **Issues** and **Pull requests**: the 10 most recently updated open ones, with
+  *New issue* and *Open a PR* buttons that open GitHub's own forms.
+- **Actions**: every GitHub Actions workflow and the result of its latest run.
+- **Contributors**: the top 30 contributors by commit count.
+- **Structure** and **Raw data**: the detailed facts and the full JSON report.
+
 - `analyser.py`: the analysis logic. It also runs on its own from the command line.
 - `app.py`: a FastAPI server with a JSON API (`POST /api/analyze`) and the web page.
 - `static/`: the web page (plain HTML, CSS and JS; no build step).

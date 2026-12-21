@@ -110,6 +110,10 @@
       <div class="tabs" role="tablist" aria-label="Report sections">
         <button role="tab" id="tab-overview" aria-controls="pane-overview" aria-selected="true">Overview</button>
         <button role="tab" id="tab-review" aria-controls="pane-review" aria-selected="false" tabindex="-1">AI review</button>
+        <button role="tab" id="tab-issues" aria-controls="pane-issues" aria-selected="false" tabindex="-1">Issues <span id="count-issues" class="count"></span></button>
+        <button role="tab" id="tab-pulls" aria-controls="pane-pulls" aria-selected="false" tabindex="-1">Pull requests <span id="count-pulls" class="count"></span></button>
+        <button role="tab" id="tab-actions" aria-controls="pane-actions" aria-selected="false" tabindex="-1">Actions <span id="count-actions" class="count"></span></button>
+        <button role="tab" id="tab-people" aria-controls="pane-people" aria-selected="false" tabindex="-1">Contributors <span id="count-people" class="count"></span></button>
         <button role="tab" id="tab-structure" aria-controls="pane-structure" aria-selected="false" tabindex="-1">Structure</button>
         <button role="tab" id="tab-raw" aria-controls="pane-raw" aria-selected="false" tabindex="-1">Raw data</button>
       </div>
@@ -134,10 +138,65 @@
           <div class="actions">
             <button type="button" id="copy-review" class="ghost">Copy</button>
             <button type="button" id="download-md" class="ghost">Download .md</button>
+            <a id="review-issue" class="ghost" target="_blank" rel="noopener noreferrer">Post as issue ↗</a>
           </div>
         </div>
         <article id="r-review" class="review"></article>
         <p class="muted small disclaimer">AI output can be wrong. Check claims against the cited files.</p>
+      </div>
+
+      <div id="pane-issues" role="tabpanel" aria-labelledby="tab-issues" class="panel" hidden>
+        <div class="pane-head">
+          <div>
+            <h3>Open issues</h3>
+            <p class="muted small">Most recently updated first.</p>
+          </div>
+          <div class="actions">
+            <a id="new-issue" class="primary small-btn" target="_blank" rel="noopener noreferrer">New issue ↗</a>
+            <a id="all-issues" class="ghost" target="_blank" rel="noopener noreferrer">View all ↗</a>
+          </div>
+        </div>
+        <ul id="r-issues" class="items"></ul>
+      </div>
+
+      <div id="pane-pulls" role="tabpanel" aria-labelledby="tab-pulls" class="panel" hidden>
+        <div class="pane-head">
+          <div>
+            <h3>Open pull requests</h3>
+            <p class="muted small">Most recently updated first.</p>
+          </div>
+          <div class="actions">
+            <a id="new-pr" class="primary small-btn" target="_blank" rel="noopener noreferrer">Open a PR ↗</a>
+            <a id="all-pulls" class="ghost" target="_blank" rel="noopener noreferrer">View all ↗</a>
+          </div>
+        </div>
+        <ul id="r-pulls" class="items"></ul>
+      </div>
+
+      <div id="pane-actions" role="tabpanel" aria-labelledby="tab-actions" class="panel" hidden>
+        <div class="pane-head">
+          <div>
+            <h3>All workflows</h3>
+            <p class="muted small">GitHub Actions workflows and the result of each one's latest run.</p>
+          </div>
+          <div class="actions">
+            <a id="all-actions" class="ghost" target="_blank" rel="noopener noreferrer">Open Actions ↗</a>
+          </div>
+        </div>
+        <ul id="r-workflows" class="items"></ul>
+      </div>
+
+      <div id="pane-people" role="tabpanel" aria-labelledby="tab-people" class="panel" hidden>
+        <div class="pane-head">
+          <div>
+            <h3>Contributors</h3>
+            <p class="muted small">Ranked by commits on the default branch.</p>
+          </div>
+          <div class="actions">
+            <a id="all-people" class="ghost" target="_blank" rel="noopener noreferrer">View all ↗</a>
+          </div>
+        </div>
+        <ul id="r-people" class="people"></ul>
       </div>
 
       <div id="pane-structure" role="tabpanel" aria-labelledby="tab-structure" class="panel" hidden>

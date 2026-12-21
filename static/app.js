@@ -381,7 +381,12 @@ function render(report) {
   $("r-review").innerHTML = report.ai_ok
     ? renderMarkdown(report.review)
     : `<p class="notice">${escapeHtml(report.review)}</p>`;
-  $("copy-review").hidden = $("download-md").hidden = !report.ai_ok;
+  $("copy-review").hidden = $("download-md").hidden = $("review-issue").hidden = !report.ai_ok;
+  if (report.ai_ok) $("review-issue").href = reviewIssueUrl(f.repository, report.review);
+
+  renderActivity(f.repository, report.activity || {});
+  renderWorkflows(f.repository, (report.activity || {}).workflows);
+  renderContributors(f.repository, (report.activity || {}).contributors);
   $("tab-review").textContent = report.ai_ok ? "AI review" : "AI review (off)";
 
   // Structure
@@ -398,7 +403,8 @@ function render(report) {
     ["Identical files", codeList(f.identical_file_examples)],
     ["Files read", codeList(f.excerpt_paths)],
   ];
-  if (f.sample_warnings?.length) facts.push(["Warnings", codeList(f.sample_warnings)]);
+  const warnings = [...(f.sample_warnings || []), ...(f.activity_warnings || [])];
+  if (warnings.length) facts.push(["Warnings", codeList(warnings)]);
   $("r-facts").innerHTML = facts.map(([k, v]) => `<dt>${escapeHtml(k)}</dt><dd>${v}</dd>`).join("");
 
   $("r-json").textContent = JSON.stringify(report, null, 2);
@@ -407,6 +413,126 @@ function render(report) {
   selectTab(report.ai_ok ? "tab-review" : "tab-overview", false);
   $("r-title").focus({ preventScroll: true });
   $("result").scrollIntoView({ block: "start" });
+}
+
+/* ---------- issues and pull requests ---------- */
+
+function reviewIssueUrl(repo, review) {
+  // GitHub pre-fills a new issue from the URL; keep it under its ~8 KB URL limit.
+  const title = "Repository review: suggested improvements";
+  let body = review;
+  const build = (text) => `https://github.com/${repo}/issues/new?title=${encodeURIComponent(title)}&body=${encodeURIComponent(text)}`;
+  while (build(body).length > 7500 && body.length > 200) {
+    body = body.slice(0, Math.floor(body.length * 0.85));
+  }
+  if (body !== review) body += "\n\n_(Review shortened to fit. Full version in Repo Analyser.)_";
+  return build(body);
+}
+
+function activityItem(item, isPr) {
+  const state = isPr ? `pr${item.draft ? " draft" : ""}` : "";
+  const labels = (item.labels || []).map((l) => `<span class="label">${escapeHtml(l)}</span>`).join("");
+  const extra = isPr
+    ? (item.draft ? "<span>Draft</span>" : "") +
+      (item.head && item.base ? `<span><code>${escapeHtml(item.head)}</code> → <code>${escapeHtml(item.base)}</code></span>` : "")
+    : (item.comments ? `<span>💬 ${escapeHtml(item.comments)}</span>` : "");
+  const safeUrl = /^https:\/\/github\.com\//.test(item.url || "") ? item.url : "#";
+  return `<li>
+    <span class="state ${state}" aria-hidden="true"></span>
+    <div>
+      <a class="title" href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(item.title)} <span class="muted">#${escapeHtml(item.number)}</span></a>
+      <div class="meta">
+        <span>${isPr ? (item.draft ? "Draft PR" : "Open PR") : "Opened"} ${relativeTime(item.created_utc)} by ${escapeHtml(item.author || "unknown")}</span>
+        ${extra}${labels}
+      </div>
+    </div>
+  </li>`;
+}
+
+function renderActivity(repo, activity) {
+  const base = `https://github.com/${repo}`;
+  $("new-issue").href = `${base}/issues/new`;
+  $("all-issues").href = `${base}/issues`;
+  $("new-pr").href = `${base}/compare`;
+  $("all-pulls").href = `${base}/pulls`;
+
+  const sections = [
+    ["r-issues", "count-issues", activity.issues, false, "No open issues 🎉"],
+    ["r-pulls", "count-pulls", activity.pull_requests, true, "No open pull requests."],
+  ];
+  for (const [listId, countId, items, isPr, emptyText] of sections) {
+    const list = items || [];
+    $(countId).textContent = list.length >= 10 ? "10+" : String(list.length);
+    $(listId).innerHTML = list.length
+      ? list.map((item) => activityItem(item, isPr)).join("")
+      : `<li class="empty">${escapeHtml(emptyText)}</li>`;
+  }
+}
+
+const RUN_LABELS = {
+  success: "Passing", failure: "Failing", cancelled: "Cancelled", skipped: "Skipped",
+  timed_out: "Timed out", action_required: "Needs approval", neutral: "Neutral",
+  startup_failure: "Startup failure", in_progress: "Running", queued: "Queued",
+  waiting: "Waiting", pending: "Pending",
+};
+
+function workflowItem(wf) {
+  const run = wf.latest_run;
+  const outcome = wf.state && wf.state !== "active" ? "disabled"
+    : run ? (run.conclusion || run.status || "none") : "none";
+  const label = outcome === "disabled" ? "Disabled" : run ? (RUN_LABELS[outcome] || outcome) : "No runs yet";
+  const dot = outcome === "success" ? "success" : /failure|timed_out/.test(outcome) ? "failure" : "";
+  const safe = (u) => /^https:\/\/github\.com\//.test(u || "") ? u : null;
+  const link = safe(wf.url) || safe(run?.url) || "#";
+  const runLink = safe(run?.url);
+  const runInfo = run
+    ? `<span>Last run ${relativeTime(run.created_utc)}${run.event ? ` on ${escapeHtml(run.event)}` : ""}${run.branch ? ` · <code>${escapeHtml(run.branch)}</code>` : ""}</span>` +
+      (runLink ? `<a href="${escapeHtml(runLink)}" target="_blank" rel="noopener noreferrer">View run ↗</a>` : "")
+    : "";
+  return `<li>
+    <span class="state wf ${dot}" aria-hidden="true"></span>
+    <div>
+      <a class="title" href="${escapeHtml(link)}" target="_blank" rel="noopener noreferrer">${escapeHtml(wf.name)}</a>
+      <div class="meta">
+        <span class="run ${escapeHtml(outcome)}">${escapeHtml(label)}</span>
+        <code>${escapeHtml(wf.path || "")}</code>
+        ${runInfo}
+      </div>
+    </div>
+  </li>`;
+}
+
+function renderWorkflows(repo, workflows) {
+  const list = workflows || [];
+  $("all-actions").href = `https://github.com/${repo}/actions`;
+  $("count-actions").textContent = String(list.length);
+  $("r-workflows").innerHTML = list.length
+    ? list.map(workflowItem).join("")
+    : '<li class="empty">No GitHub Actions workflows in this repository.</li>';
+}
+
+function renderContributors(repo, people) {
+  const list = people || [];
+  $("all-people").href = `https://github.com/${repo}/graphs/contributors`;
+  $("count-people").textContent = list.length >= 30 ? "30+" : String(list.length);
+  const total = list.reduce((sum, p) => sum + (p.commits || 0), 0) || 1;
+  $("r-people").innerHTML = list.length
+    ? list.map((p) => {
+        const avatar = /^https:\/\/avatars\.githubusercontent\.com\//.test(p.avatar_url || "")
+          ? `<img src="${escapeHtml(p.avatar_url + (p.avatar_url.includes("?") ? "&" : "?") + "s=80")}" alt="" loading="lazy" width="40" height="40">`
+          : '<span class="avatar" aria-hidden="true"></span>';
+        const url = /^https:\/\/github\.com\//.test(p.url || "") ? p.url : "#";
+        const pct = Math.round(((p.commits || 0) / total) * 100);
+        return `<li><a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">
+          ${avatar}
+          <div>
+            <strong>${escapeHtml(p.login)}${p.bot ? ' <span class="label">bot</span>' : ""}</strong>
+            <span class="muted">${compact(p.commits)} commit${p.commits === 1 ? "" : "s"} · ${pct === 0 && p.commits ? "<1" : pct}%</span>
+            <div class="share" aria-hidden="true"><span style="width:${pct}%"></span></div>
+          </div>
+        </a></li>`;
+      }).join("")
+    : '<li class="empty">No contributors listed.</li>';
 }
 
 /* ---------- tabs ---------- */

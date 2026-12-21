@@ -95,6 +95,7 @@ def github_get(path: str) -> dict:
 
 def fetch_repository_info(repo: str) -> dict:
     data = github_get(repo)
+    print(data)
     if data.get("private") is not False:
         raise AnalysisError("Only public repositories are supported.")
     return {
@@ -180,6 +181,108 @@ def read_samples(repo: str, files: dict, facts: dict) -> tuple[dict, list]:
         except (ValueError, KeyError, TypeError, UnicodeDecodeError):
             warnings.append(f"Could not read {path}")
     return samples, warnings
+
+
+ACTIVITY_LIMIT = 10
+
+
+def _activity_item(item: dict, is_pr: bool) -> dict:
+    """Keep only what the page shows. Titles come from strangers, so they stay plain text."""
+    entry = {
+        "number": item.get("number"),
+        "title": CONTROL_CHARS.sub("", str(item.get("title") or ""))[:200],
+        "author": (item.get("user") or {}).get("login"),
+        "created_utc": item.get("created_at"),
+        "updated_utc": item.get("updated_at"),
+        "labels": [str(label.get("name"))[:40] for label in item.get("labels") or []
+                   if isinstance(label, dict)][:5],
+        "url": item.get("html_url"),
+    }
+    if is_pr:
+        entry["draft"] = bool(item.get("draft"))
+        entry["base"] = (item.get("base") or {}).get("ref")
+        entry["head"] = (item.get("head") or {}).get("label")
+    else:
+        entry["comments"] = item.get("comments", 0)
+    return entry
+
+
+def fetch_activity(repo: str) -> tuple[dict, list]:
+    """Latest open issues and pull requests. Failures become warnings, not errors."""
+    activity, warnings = {"issues": [], "pull_requests": []}, []
+    try:
+        # The issues endpoint also returns pull requests; drop those.
+        items = github_get(f"{repo}/issues?state=open&sort=updated&direction=desc&per_page=30")
+        activity["issues"] = [_activity_item(i, False) for i in items
+                              if isinstance(i, dict) and "pull_request" not in i][:ACTIVITY_LIMIT]
+    except AnalysisError as exc:
+        warnings.append(f"Could not list issues: {exc}")
+    try:
+        items = github_get(f"{repo}/pulls?state=open&sort=updated&direction=desc&per_page={ACTIVITY_LIMIT}")
+        activity["pull_requests"] = [_activity_item(i, True) for i in items if isinstance(i, dict)]
+    except AnalysisError as exc:
+        warnings.append(f"Could not list pull requests: {exc}")
+    return activity, warnings
+
+
+def fetch_workflows(repo: str) -> tuple[list, list]:
+    """Every GitHub Actions workflow, each with its most recent run if one is listed."""
+    try:
+        data = github_get(f"{repo}/actions/workflows?per_page=100")
+        workflows = data.get("workflows") or []
+    except (AnalysisError, AttributeError) as exc:
+        return [], [f"Could not list workflows: {exc}"]
+
+    latest, warnings = {}, []
+    if workflows:
+        try:
+            runs = github_get(f"{repo}/actions/runs?per_page=100").get("workflow_runs") or []
+            for run in runs:  # newest first, so keep the first run seen per workflow
+                latest.setdefault(run.get("workflow_id"), run)
+        except (AnalysisError, AttributeError) as exc:
+            warnings.append(f"Could not list workflow runs: {exc}")
+
+    result = []
+    for wf in workflows:
+        run = latest.get(wf.get("id"))
+        result.append({
+            "name": CONTROL_CHARS.sub("", str(wf.get("name") or wf.get("path") or ""))[:120],
+            "path": wf.get("path"),
+            "state": wf.get("state"),
+            "url": wf.get("html_url"),
+            "latest_run": None if not run else {
+                "status": run.get("status"),
+                "conclusion": run.get("conclusion"),
+                "event": run.get("event"),
+                "branch": run.get("head_branch"),
+                "created_utc": run.get("created_at"),
+                "url": run.get("html_url"),
+            },
+        })
+    return result, warnings
+
+
+CONTRIBUTOR_LIMIT = 30
+
+
+def fetch_contributors(repo: str) -> tuple[list, list]:
+    """Top contributors by commit count, as GitHub reports them."""
+    try:
+        items = github_get(f"{repo}/contributors?per_page={CONTRIBUTOR_LIMIT}")
+    except AnalysisError as exc:
+        return [], [f"Could not list contributors: {exc}"]
+    result = []
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, dict) or not item.get("login"):
+            continue
+        result.append({
+            "login": str(item["login"])[:60],
+            "avatar_url": item.get("avatar_url"),
+            "url": item.get("html_url"),
+            "commits": item.get("contributions", 0),
+            "bot": item.get("type") == "Bot" or str(item["login"]).endswith("[bot]"),
+        })
+    return result, []
 
 
 def model_name() -> str:
@@ -300,6 +403,20 @@ def analyze_repository(repository: str, *, use_ai: bool = True,
         facts["sample_warnings"] = warnings
     facts["excerpt_paths"] = list(samples)
 
+    activity, activity_warnings = fetch_activity(repo)
+    facts["open_issues_listed"] = len(activity["issues"])
+    facts["open_pull_requests_listed"] = len(activity["pull_requests"])
+    workflows, workflow_warnings = fetch_workflows(repo)
+    activity["workflows"] = workflows
+    facts["workflows_total"] = len(workflows)
+    activity_warnings += workflow_warnings
+    contributors, contributor_warnings = fetch_contributors(repo)
+    activity["contributors"] = contributors
+    facts["contributors_listed"] = len(contributors)
+    activity_warnings += contributor_warnings
+    if activity_warnings:
+        facts["activity_warnings"] = activity_warnings
+
     if use_ai:
         review, ai_ok = analyze_with_ai(facts, samples)
     else:
@@ -308,6 +425,7 @@ def analyze_repository(repository: str, *, use_ai: bool = True,
     return {
         "generated_utc": datetime.now(timezone.utc).isoformat(),
         "facts": facts,
+        "activity": activity,
         "review": review,
         "ai_ok": ai_ok,
         "model": model_name() if use_ai else None,
@@ -339,6 +457,23 @@ def main() -> int:
     print(json.dumps(report["facts"], indent=2))
     if report["facts"]["partial_tree"]:
         print("Warning: partial file listing. Counts cover returned files only.")
+    for label, key in (("OPEN ISSUES", "issues"), ("OPEN PULL REQUESTS", "pull_requests")):
+        print(f"\n{label}")
+        for item in report["activity"][key] or []:
+            print(f"  #{item['number']} {item['title']} ({item['author']})")
+        if not report["activity"][key]:
+            print("  none")
+    print("\nWORKFLOWS")
+    for wf in report["activity"]["workflows"]:
+        run = wf["latest_run"] or {}
+        print(f"  {wf['name']} ({wf['path']}): {run.get('conclusion') or run.get('status') or 'no runs'}")
+    if not report["activity"]["workflows"]:
+        print("  none")
+    print("\nTOP CONTRIBUTORS")
+    for person in report["activity"]["contributors"][:10]:
+        print(f"  {person['login']}: {person['commits']} commits")
+    if not report["activity"]["contributors"]:
+        print("  none")
     print("\nAI REVIEW")
     print(report["review"])
     if args.json:
