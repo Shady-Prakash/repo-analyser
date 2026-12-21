@@ -9,7 +9,6 @@ from __future__ import annotations
 import base64
 import difflib
 import json
-import os
 import re
 import time
 import uuid
@@ -17,14 +16,15 @@ from pathlib import PurePosixPath
 from urllib.parse import quote
 
 import analyser
+import config
 from analyser import AnalysisError
 
 # Sized for Groq's free plan, which allows about 8,000 tokens per minute for a request
 # (code sent + room for the answer). Raise these on a paid plan.
-MAX_FILES = int(os.getenv("FIX_MAX_FILES", "4"))
-MAX_FILE_BYTES = int(os.getenv("FIX_MAX_FILE_BYTES", "8000"))
-MAX_TOTAL_BYTES = int(os.getenv("FIX_MAX_TOTAL_BYTES", "11000"))
-MAX_OUTPUT_TOKENS = int(os.getenv("FIX_MAX_OUTPUT_TOKENS", "3200"))
+MAX_FILES = config.get_int("FIX_MAX_FILES")
+MAX_FILE_BYTES = config.get_int("FIX_MAX_FILE_BYTES")
+MAX_TOTAL_BYTES = config.get_int("FIX_MAX_TOTAL_BYTES")
+MAX_OUTPUT_TOKENS = config.get_int("FIX_MAX_OUTPUT_TOKENS")
 MAX_FINDINGS = 12
 MAX_EDITS_PER_FINDING = 6
 MAX_DIFF_CHARS = 20_000
@@ -199,36 +199,15 @@ def normalise_findings(data: dict, contents: dict) -> list[dict]:
     return findings
 
 
-def ask_model(repo: str, contents: dict) -> dict:
-    key = analyser.groq_key()
-    if not key:
+def ask_model(repo: str, contents: dict) -> tuple[dict, "analyser.Provider"]:
+    """Ask the AI chain for findings. Returns (parsed answer, the provider that answered)."""
+    if not analyser.ai_providers():
         raise AnalysisError("AI fixes need GROQ_API_KEY on the server.")
-    paused = analyser.current_ai_wait()
-    if paused:
-        raise analyser.AIRateLimited(analyser.rate_limit_message(paused), paused)
-    model = analyser.model_name()
-    options = {"reasoning_effort": "medium"} if model.startswith("openai/gpt-oss") else {}
-    try:
-        client = analyser.groq_client(key)
-        response = client.chat.completions.create(
-            model=model,
-            messages=[
-                {"role": "system", "content": FIX_PROMPT},
-                {"role": "user", "content": json.dumps({"repository": repo, "files": contents})},
-            ],
-            temperature=0.1,
-            max_completion_tokens=MAX_OUTPUT_TOKENS,
-            response_format={"type": "json_object"},
-            **options,
-        )
-        text = response.choices[0].message.content or ""
-    except Exception as exc:  # the SDK raises many error types
-        wait = analyser.ai_wait_info(exc)
-        if wait:
-            analyser.note_ai_wait(wait)
-            raise analyser.AIRateLimited(analyser.rate_limit_message(wait), wait) from exc
-        raise AnalysisError(analyser.explain_ai_error(exc, model, key)) from exc
-    return parse_model_json(text)
+    text, provider = analyser.ai_chat(
+        [{"role": "system", "content": FIX_PROMPT},
+         {"role": "user", "content": json.dumps({"repository": repo, "files": contents})}],
+        temperature=0.1, max_tokens=MAX_OUTPUT_TOKENS, json_mode=True)
+    return parse_model_json(text), provider
 
 
 # ---------- the whole flow ----------
@@ -251,7 +230,8 @@ def generate_fixes(repository: str) -> dict:
     if not contents:
         raise AnalysisError("The selected source files could not be read as text.")
 
-    data = ask_model(repo, contents)
+    data, provider = ask_model(repo, contents)
+    chain = analyser.ai_providers()
     findings = normalise_findings(data, contents)
     return {
         "id": uuid.uuid4().hex,
@@ -259,7 +239,8 @@ def generate_fixes(repository: str) -> dict:
         "repository": info["repository"],
         "branch": branch,
         "base_sha": base_sha,
-        "model": analyser.model_name(),
+        "model": provider.label,
+        "ai_fallback": bool(chain) and provider != chain[0],
         "summary": _clean(data.get("summary"), 600),
         "files_reviewed": list(contents),
         "modes": {path: files[path].get("mode", "100644") for path in contents},
@@ -277,6 +258,7 @@ def public_view(proposal: dict) -> dict:
         "branch": proposal["branch"],
         "base_sha": proposal["base_sha"],
         "model": proposal["model"],
+        "ai_fallback": proposal.get("ai_fallback", False),
         "summary": proposal["summary"],
         "files_reviewed": proposal["files_reviewed"],
         "findings": [{k: f[k] for k in keep} for f in proposal["findings"]],

@@ -4,7 +4,6 @@ Run locally:  uvicorn app:app --reload
 """
 from __future__ import annotations
 
-import os
 import secrets
 import threading
 import time
@@ -19,17 +18,18 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 import analyser
+import config as settings
 import fixer
 import github_pr
-from analyser import (LIST_KINDS, MAX_PAGE, AnalysisError, analyze_repository, groq_key,
+from analyser import (LIST_KINDS, MAX_PAGE, AnalysisError, analyze_repository,
                       list_page, model_name, repository_name)
 
 STATIC_DIR = Path(__file__).parent / "static"
-RATE_LIMIT = int(os.getenv("RATE_LIMIT_PER_MINUTE", "5"))
-LIST_RATE_LIMIT = int(os.getenv("LIST_RATE_LIMIT_PER_MINUTE", "40"))
-CACHE_SECONDS = int(os.getenv("CACHE_SECONDS", "600"))
-FIX_RATE_LIMIT = int(os.getenv("FIX_RATE_LIMIT_PER_MINUTE", "3"))
-PR_RATE_LIMIT = int(os.getenv("PR_RATE_LIMIT_PER_MINUTE", "3"))
+RATE_LIMIT = settings.get_int("RATE_LIMIT_PER_MINUTE")
+LIST_RATE_LIMIT = settings.get_int("LIST_RATE_LIMIT_PER_MINUTE")
+CACHE_SECONDS = settings.get_int("CACHE_SECONDS")
+FIX_RATE_LIMIT = settings.get_int("FIX_RATE_LIMIT_PER_MINUTE")
+PR_RATE_LIMIT = settings.get_int("PR_RATE_LIMIT_PER_MINUTE")
 PROPOSAL_SECONDS = 60 * 60       # how long generated fixes can be turned into a PR
 SESSION_SECONDS = 8 * 60 * 60    # how long a GitHub sign-in lasts
 SESSION_COOKIE = "ra_session"
@@ -120,11 +120,12 @@ def healthz():
 def config():
     """Tell the page whether the AI review is available, without exposing the key."""
     return {
-        "ai_available": bool(groq_key()),
+        "ai_available": bool(analyser.ai_providers()),
         "model": model_name(),
+        "fallback_models": [p.label for p in analyser.ai_providers()[1:]],
         "rate_limit_per_minute": RATE_LIMIT,
         "cache_minutes": CACHE_SECONDS // 60,
-        "fixes_available": bool(groq_key()),
+        "fixes_available": bool(analyser.ai_providers()),
         "github_sign_in_available": github_pr.oauth_configured(),
     }
 
@@ -191,7 +192,7 @@ def is_https(request: Request) -> bool:
 
 
 def callback_url(request: Request) -> str:
-    base = github_pr.setting("PUBLIC_URL").rstrip("/")
+    base = settings.get("PUBLIC_URL").rstrip("/")
     if not base:
         host = request.headers.get("host", "127.0.0.1:8000")
         base = f"{'https' if is_https(request) else 'http'}://{host}"
@@ -304,7 +305,7 @@ def create_fixes(body: FixRequest, request: Request):
         repo = repository_name(body.repository)
     except AnalysisError as exc:
         raise HTTPException(400, str(exc)) from exc
-    if not groq_key():
+    if not analyser.ai_providers():
         raise HTTPException(503, "AI fixes need GROQ_API_KEY on the server.")
     check_rate_limit(client_ip(request), "fixes", FIX_RATE_LIMIT)
     try:

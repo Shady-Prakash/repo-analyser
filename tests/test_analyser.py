@@ -207,10 +207,10 @@ DAILY_LIMIT = ("Rate limit reached for model `openai/gpt-oss-120b` in organizati
 
 
 @pytest.fixture(autouse=True)
-def no_ai_pause():
-    analyser._ai_paused.update(until=0.0, scope="minute")
+def no_ai_pause(monkeypatch):
+    analyser._ai_paused.clear()
     yield
-    analyser._ai_paused.update(until=0.0, scope="minute")
+    analyser._ai_paused.clear()
 
 
 @pytest.mark.parametrize("message, seconds, scope", [
@@ -236,22 +236,118 @@ def test_rate_limit_message_is_friendly():
     assert "1 h 2 min" in analyser.rate_limit_message({"seconds": 3723, "scope": "day"})
 
 
-def test_review_pauses_after_rate_limit(monkeypatch):
-    calls = []
+class FakeAI:
+    """Stands in for the OpenAI SDK: `answers` maps a model to a reply or an exception."""
 
-    class Completions:
-        def create(self, **kwargs):
-            calls.append(kwargs)
-            raise FakeStatusError(429, DAILY_LIMIT)
+    def __init__(self, answers):
+        self.answers, self.calls = answers, []
 
-    class Client:
-        chat = type("Chat", (), {"completions": Completions()})()
+    def __call__(self, provider):
+        fake = self
 
+        class Completions:
+            def create(self, **kwargs):
+                fake.calls.append((provider.name, kwargs["model"], kwargs))
+                answer = fake.answers[kwargs["model"]]
+                if isinstance(answer, Exception):
+                    raise answer
+                message = type("M", (), {"content": answer})()
+                return type("R", (), {"choices": [type("C", (), {"message": message})()]})()
+
+        return type("Client", (), {"chat": type("Chat", (), {"completions": Completions()})()})()
+
+
+def test_provider_chain_order(monkeypatch):
     monkeypatch.setenv("GROQ_API_KEY", "gsk_test")
-    monkeypatch.setattr(analyser, "groq_client", lambda key: Client())
+    assert [p.label for p in analyser.ai_providers()] == ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]
+    monkeypatch.setenv("OLLAMA_API_KEY", "ok")
+    chain = analyser.ai_providers()
+    assert chain[-1].label == "gpt-oss:120b via Ollama" and chain[-1].base_url == "https://ollama.com/v1"
+    monkeypatch.delenv("OLLAMA_API_KEY")
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://localhost:11434")
+    monkeypatch.setenv("GROQ_FALLBACK_MODEL", "none")
+    chain = analyser.ai_providers()
+    assert [p.label for p in chain] == ["openai/gpt-oss-120b", "gpt-oss:20b via Ollama"]
+    assert chain[-1].base_url == "http://localhost:11434/v1"
+
+
+def test_falls_back_on_rate_limit(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test")
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://localhost:11434")
+    fake = FakeAI({"openai/gpt-oss-120b": FakeStatusError(429, DAILY_LIMIT),
+                   "openai/gpt-oss-20b": FakeStatusError(429, "per minute. Please try again in 30s."),
+                   "gpt-oss:20b": "## Review from Ollama"})
+    monkeypatch.setattr(analyser, "_client", fake)
     text, ok, wait = analyser.analyze_with_ai_details({}, {})
-    assert not ok and wait["scope"] == "day" and "20 min" in text and "org_" not in text
-    # While paused, Groq is not called again.
+    assert ok and text == "## Review from Ollama" and wait is None
+    assert analyser.last_answer_model() == ("gpt-oss:20b via Ollama", True)
+    assert [c[1] for c in fake.calls] == ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "gpt-oss:20b"]
+    assert "max_tokens" in fake.calls[2][2] and "reasoning_effort" not in fake.calls[2][2]
+    # Paused models are skipped next time: only Ollama is called.
+    analyser.analyze_with_ai_details({}, {})
+    assert [c[1] for c in fake.calls[3:]] == ["gpt-oss:20b"]
+
+
+def test_all_rate_limited_gives_soonest_wait(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test")
+    fake = FakeAI({"openai/gpt-oss-120b": FakeStatusError(429, DAILY_LIMIT),
+                   "openai/gpt-oss-20b": FakeStatusError(429, "per minute (TPM). Please try again in 30s.")})
+    monkeypatch.setattr(analyser, "_client", fake)
     text, ok, wait = analyser.analyze_with_ai_details({}, {})
-    assert not ok and wait and len(calls) == 1
+    assert not ok and wait["seconds"] == 30 and wait["scope"] == "minute" and "org_" not in text
+    assert analyser.current_ai_wait()["seconds"] <= 30
+    # While every model is paused, nothing is called.
+    analyser.analyze_with_ai_details({}, {})
+    assert len(fake.calls) == 2
     assert analyser.analyze_with_ai({}, {})[1] is False
+
+
+def test_primary_error_is_not_hidden_by_fallback(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test")
+    monkeypatch.setenv("GROQ_MODEL", "bad/model")
+    fake = FakeAI({"bad/model": FakeStatusError(404, "model not found"), "openai/gpt-oss-20b": "fine"})
+    monkeypatch.setattr(analyser, "_client", fake)
+    text, ok, _ = analyser.analyze_with_ai_details({}, {})
+    assert not ok and "no model called 'bad/model'" in text and len(fake.calls) == 1
+
+
+def test_broken_fallback_is_skipped(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test")
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://localhost:11434")
+    fake = FakeAI({"openai/gpt-oss-120b": FakeStatusError(429, DAILY_LIMIT),
+                   "openai/gpt-oss-20b": FakeStatusError(500, "server error"),
+                   "gpt-oss:20b": FakeStatusError(None, "connection refused")})
+    monkeypatch.setattr(analyser, "_client", fake)
+    text, ok, wait = analyser.analyze_with_ai_details({}, {})
+    assert not ok and wait["scope"] == "day"  # Groq's wait wins over the broken fallbacks
+
+
+# ---------- settings ----------
+
+def test_config_reads_env_file_then_environment(tmp_path, monkeypatch):
+    import config
+
+    env = tmp_path / ".env"
+    env.write_text('GROQ_MODEL="from/file"\nOLLAMA_BASE_URL=http://localhost:11434\nPUBLIC_URL=\n')
+    monkeypatch.setattr(config, "ENV_FILE", env)
+    assert config.get("GROQ_MODEL") == "from/file"            # quotes removed
+    assert config.get("PUBLIC_URL") == ""                    # empty stays empty (default is "")
+    assert config.get("GROQ_FALLBACK_MODEL") == "openai/gpt-oss-20b"  # default
+    monkeypatch.setenv("GROQ_MODEL", "from/environment")
+    assert config.get("GROQ_MODEL") == "from/environment"    # the environment wins (Render)
+    monkeypatch.delenv("GROQ_MODEL")
+    import os, time
+    env.write_text("GROQ_MODEL=edited/model\n")
+    os.utime(env, (time.time() + 5, time.time() + 5))
+    assert config.get("GROQ_MODEL") == "edited/model"        # edits apply without a restart
+    assert config.get_int("CACHE_SECONDS") == 600
+
+
+def test_chain_uses_configured_urls(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test")
+    monkeypatch.setenv("GROQ_BASE_URL", "https://proxy.example/v1/")
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://gpu-box:11434")
+    monkeypatch.setenv("OLLAMA_MODEL", "gpt-oss:latest")
+    chain = analyser.ai_providers()
+    assert chain[0].base_url == "https://proxy.example/v1"
+    assert (chain[-1].base_url, chain[-1].model) == ("http://gpu-box:11434/v1", "gpt-oss:latest")

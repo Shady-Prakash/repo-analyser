@@ -10,16 +10,15 @@ from __future__ import annotations
 
 import re
 from getpass import getpass
-from pathlib import Path
 
-ENV = Path(__file__).with_name(".env")
-LIVE_URL = "https://repo-analyser-j9xb.onrender.com"
+import config
+
+ENV = config.ENV_FILE
+LOCAL_URL = "http://127.0.0.1:8000"  # where `uvicorn app:app` serves by default
 
 
-def current_public_url(text: str) -> str:
-    match = re.search(r"^PUBLIC_URL=(.+)$", text, re.M)
-    value = match.group(1).strip().strip("'\"").rstrip("/") if match else ""
-    return value or LIVE_URL
+def current_public_url() -> str:
+    return config.get("PUBLIC_URL").rstrip("/") or LOCAL_URL
 
 
 def set_values(text: str, values: dict) -> str:
@@ -35,11 +34,11 @@ def set_values(text: str, values: dict) -> str:
 
 def main() -> int:
     text = ENV.read_text(encoding="utf-8") if ENV.exists() else ""
-    default_url = current_public_url(text)
+    default_url = current_public_url()
     print("GitHub sign-in setup for Repo Analyser\n")
     public_url = input(f"Site address [{default_url}]: ").strip().rstrip("/") or default_url
     if not re.fullmatch(r"https?://[^\s/]+", public_url):
-        print("Use just the address, e.g. https://repo-analyser-j9xb.onrender.com. Nothing was saved.")
+        print("Use just the address, e.g. https://your-app.onrender.com. Nothing was saved.")
         return 1
     print("\n1. Open https://github.com/settings/applications/new (or edit your existing app)")
     print(f"2. Homepage URL:                {public_url}")

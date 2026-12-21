@@ -13,6 +13,10 @@ services:
         value: 3.12.8
       - key: GROQ_MODEL
         value: openai/gpt-oss-120b
+      - key: GROQ_FALLBACK_MODEL
+        value: openai/gpt-oss-20b   # used when the main model hits its rate limit
+      - key: OLLAMA_API_KEY
+        sync: false   # optional: Ollama Cloud as the last fallback
       - key: GROQ_API_KEY
         sync: false   # Render asks you for this value; it is never stored in Git
       - key: GITHUB_TOKEN

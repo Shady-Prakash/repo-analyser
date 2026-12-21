@@ -111,6 +111,27 @@ The app asks for the `public_repo` scope: enough to fork public repositories and
 requests, and nothing on private ones. Sign-ins are kept in the server's memory for 8 hours and
 are lost when the server restarts or the free Render instance sleeps; just sign in again.
 
+### When the AI hits its limit: automatic fallback
+
+Each request tries these models in order and moves to the next one when a model
+returns a rate-limit error (HTTP 429):
+
+1. **Groq `openai/gpt-oss-120b`** (`GROQ_MODEL`), the main model.
+2. **Groq `openai/gpt-oss-20b`** (`GROQ_FALLBACK_MODEL`). Groq counts limits per model,
+   so this keeps working when the main model's quota is used up. Same key, no setup.
+3. **Ollama**, if you set it up:
+   - **Ollama Cloud** works on Render too: create a key at https://ollama.com/settings/keys
+     and set `OLLAMA_API_KEY`. The model defaults to `gpt-oss:120b`.
+   - **Ollama on your computer** works for local runs only: install Ollama, run
+     `ollama pull gpt-oss:20b` (needs about 16 GB of memory), and set
+     `OLLAMA_BASE_URL=http://localhost:11434`. Render's free plan can't run it.
+
+A model that reports a rate limit is skipped until its wait is over, so no quota is wasted.
+The page shows which model answered, with a *backup model* badge when it wasn't the main one.
+Only when every model is rate limited does the page show a countdown to when the AI is ready.
+A real error from the main model (wrong key or model name) is shown as-is rather than hidden
+by a fallback. Run `python analyser.py --check-ai` to see the order in use.
+
 ### Groq limits
 
 Groq's free plan allows about 8,000 tokens per minute for `openai/gpt-oss-120b`, counting the
@@ -120,10 +141,19 @@ for about one review per minute. On a paid plan, raise `FIX_MAX_FILES`, `FIX_MAX
 
 ## Settings (environment variables)
 
+All settings are read in one place, `config.py`. A value set in the environment (for example
+Render's **Environment** settings) wins; otherwise the project's `.env` is used, re-read
+whenever it changes; otherwise the default in `config.py`. No other file hard-codes a model
+name or a service address.
+
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `GROQ_API_KEY` | none | Enables the AI review. Without it, only facts are shown. |
 | `GROQ_MODEL` | `openai/gpt-oss-120b` | Any model id listed at https://console.groq.com/docs/models |
+| `GROQ_FALLBACK_MODEL` | `openai/gpt-oss-20b` | Groq model tried when the main one is rate limited. `none` turns it off. |
+| `OLLAMA_API_KEY` | none | Ollama Cloud key; adds Ollama as the last fallback. |
+| `OLLAMA_BASE_URL` | none | A local Ollama, e.g. `http://localhost:11434`; adds it as the last fallback. |
+| `OLLAMA_MODEL` | `gpt-oss:120b` (cloud), `gpt-oss:20b` (local) | Ollama model to use. |
 | `GITHUB_TOKEN` | none | Raises the GitHub API limit from 60 to 5,000 requests per hour. |
 | `RATE_LIMIT_PER_MINUTE` | `5` | Analyses per visitor IP per minute, to protect your Groq quota. |
 | `CACHE_SECONDS` | `600` | How long a result is reused for the same repository. |

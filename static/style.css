@@ -538,3 +538,8 @@ pre code { background: none; padding: 0; }
 .wait-retry:disabled { opacity: 0.55; cursor: not-allowed; }
 @media (prefers-reduced-motion: reduce) { .wait-icon svg { animation: none; } .wait-bar span { transition: none; } }
 @media (max-width: 560px) { .wait-card { flex-direction: column; } .wait-time { font-size: 1.7rem; } }
+
+.fallback-badge {
+  display: inline-block; margin-left: 6px; padding: 1px 8px; border-radius: 99px; vertical-align: 1px;
+  background: var(--warn-soft); color: var(--text); font-size: 0.74rem; font-weight: 600; cursor: help;
+}

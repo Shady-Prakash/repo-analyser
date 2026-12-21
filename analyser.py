@@ -9,25 +9,20 @@ from __future__ import annotations
 import argparse
 import base64
 import json
-import os
 import re
+import threading
 import time
 from collections import Counter, defaultdict
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import PurePosixPath
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
-try:
-    from dotenv import load_dotenv
+import config
 
-    load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"), interpolate=False)
-except ImportError:
-    pass
-
-DEFAULT_MODEL = "openai/gpt-oss-120b"
-GROQ_BASE_URL = "https://api.groq.com/openai/v1"
+DEFAULT_MODEL = config.DEFAULTS["GROQ_MODEL"]  # only used in help text
 MAX_SAMPLE_BYTES = 100_000
 EXCERPT_CHARS = 2200
 
@@ -76,9 +71,6 @@ def repository_name(value: str) -> str:
     return value
 
 
-GITHUB_API = "https://api.github.com/"
-
-
 def github_request(path: str, *, method: str = "GET", body=None,
                    token: str | None = None) -> tuple[object, str]:
     """Call the GitHub API (path relative to api.github.com). Returns (json, Link header).
@@ -90,14 +82,15 @@ def github_request(path: str, *, method: str = "GET", body=None,
         "User-Agent": "python-repository-analyser",
         "X-GitHub-Api-Version": "2022-11-28",
     }
-    auth = token if token is not None else os.getenv("GITHUB_TOKEN")
+    auth = token if token is not None else config.get("GITHUB_TOKEN")
     if auth:
         headers["Authorization"] = f"Bearer {auth}"
     data = None
     if body is not None:
         data = json.dumps(body).encode("utf-8")
         headers["Content-Type"] = "application/json"
-    request = Request(GITHUB_API + path, data=data, headers=headers, method=method)
+    api = config.get("GITHUB_API_URL").rstrip("/") + "/"
+    request = Request(api + path, data=data, headers=headers, method=method)
     try:
         with urlopen(request, timeout=30) as response:
             raw = response.read()
@@ -366,7 +359,7 @@ def fetch_lists(repo: str, open_issues_and_prs=None) -> tuple[dict, list]:
 
 
 def model_name() -> str:
-    return (os.getenv("GROQ_MODEL") or "").strip() or DEFAULT_MODEL
+    return config.get("GROQ_MODEL")
 
 
 def analyze_with_ai(facts: dict, samples: dict) -> tuple[str, bool]:
@@ -377,61 +370,155 @@ def analyze_with_ai(facts: dict, samples: dict) -> tuple[str, bool]:
 
 def analyze_with_ai_details(facts: dict, samples: dict) -> tuple[str, bool, dict | None]:
     """Return (review text, succeeded, rate-limit wait or None)."""
+    _last_provider.provider = None
     text, ok = _review(facts, samples)
     if isinstance(text, AIRateLimited):
         return str(text), False, text.wait
     return text, ok, None
 
 
+def last_answer_model() -> tuple[str | None, bool]:
+    """(label of the model that wrote the last review, whether it was a fallback)."""
+    provider = getattr(_last_provider, "provider", None)
+    if not provider:
+        return None, False
+    chain = ai_providers()
+    return provider.label, bool(chain) and provider != chain[0]
+
+
 def _review(facts: dict, samples: dict):
-    key = groq_key()
-    if not key:
+    if not ai_providers():
         return ("AI review is off: no GROQ_API_KEY is set. Add it to .env locally, "
                 "or to the service's environment variables on Render, then restart."), False
     try:
-        from openai import OpenAI
+        import openai  # noqa: F401
     except ImportError:
         return "AI review is off: the openai package is not installed.", False
-
-    paused = current_ai_wait()
-    if paused:
-        return AIRateLimited(rate_limit_message(paused), paused), False
-    model = model_name()
-    options = {}
-    if model.startswith("openai/gpt-oss"):
-        options["reasoning_effort"] = "medium"
     try:
-        client = groq_client(key)
-        response = client.chat.completions.create(
-            model=model,
-            messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": json.dumps({"facts": facts, "excerpts": samples})},
-            ],
-            temperature=0.2,
-            max_completion_tokens=4000,
-            **options,
-        )
-        text = response.choices[0].message.content or ""
-        if not text.strip():
-            return "The model returned an empty review. Try again.", False
-        return CONTROL_CHARS.sub("", text), True
-    except Exception as exc:  # the SDK raises many error types
-        wait = ai_wait_info(exc)
-        if wait:
-            note_ai_wait(wait)
-            return AIRateLimited(rate_limit_message(wait), wait), False
-        return explain_ai_error(exc, model, key), False
+        text, provider = ai_chat(
+            [{"role": "system", "content": SYSTEM_PROMPT},
+             {"role": "user", "content": json.dumps({"facts": facts, "excerpts": samples})}],
+            temperature=0.2, max_tokens=4000)
+    except AIRateLimited as exc:
+        return exc, False
+    except AnalysisError as exc:
+        return str(exc), False
+    if not text.strip():
+        return "The model returned an empty review. Try again.", False
+    _last_provider.provider = provider
+    return CONTROL_CHARS.sub("", text), True
 
 
 def groq_key() -> str:
-    return (os.getenv("GROQ_API_KEY") or "").strip().strip('"').strip("'")
+    return config.get("GROQ_API_KEY")
 
 
 def groq_client(key: str):
     from openai import OpenAI
 
-    return OpenAI(api_key=key, base_url=GROQ_BASE_URL, timeout=90, max_retries=1)
+    return OpenAI(api_key=key, base_url=config.get("GROQ_BASE_URL"), timeout=90, max_retries=1)
+
+
+# ---------- AI provider chain ----------
+
+@dataclass(frozen=True)
+class Provider:
+    name: str        # "Groq" or "Ollama"
+    model: str
+    base_url: str
+    key: str
+    timeout: float
+
+    @property
+    def id(self) -> str:
+        return f"{self.name}:{self.model}"
+
+    @property
+    def label(self) -> str:
+        return self.model if self.name == "Groq" else f"{self.model} via Ollama"
+
+
+def ai_providers() -> list[Provider]:
+    """The models to try, in order: Groq primary, Groq fallback, then Ollama if set up."""
+    chain = []
+    key = groq_key()
+    if key:
+        groq_url = config.get("GROQ_BASE_URL").rstrip("/")
+        primary = model_name()
+        chain.append(Provider("Groq", primary, groq_url, key, 90))
+        fallback = config.get("GROQ_FALLBACK_MODEL")
+        if fallback.lower() != "none" and fallback != primary:
+            chain.append(Provider("Groq", fallback, groq_url, key, 90))
+    ollama_key, ollama_url = config.get("OLLAMA_API_KEY"), config.get("OLLAMA_BASE_URL").rstrip("/")
+    if ollama_key or ollama_url:
+        base = ollama_url or config.get("OLLAMA_CLOUD_URL").rstrip("/")
+        if not base.endswith("/v1"):
+            base += "/v1"
+        local = not ollama_url.startswith("https://") if ollama_url else False
+        model = config.get("OLLAMA_MODEL") or config.get("OLLAMA_LOCAL_MODEL" if local else "OLLAMA_CLOUD_MODEL")
+        # A local Ollama ignores the key, but the SDK needs one.
+        chain.append(Provider("Ollama", model, base, ollama_key or "ollama", 300 if local else 90))
+    return chain
+
+
+def _client(provider: Provider):
+    from openai import OpenAI
+
+    # No automatic retries: on a rate limit we move straight to the next model.
+    return OpenAI(api_key=provider.key, base_url=provider.base_url,
+                  timeout=provider.timeout, max_retries=0)
+
+
+def _call(provider: Provider, messages: list, temperature: float, max_tokens: int, json_mode: bool) -> str:
+    options = {}
+    if provider.name == "Groq":
+        options["max_completion_tokens"] = max_tokens
+        if provider.model.startswith("openai/gpt-oss"):
+            options["reasoning_effort"] = "medium"
+    else:
+        options["max_tokens"] = max_tokens
+    if json_mode:
+        options["response_format"] = {"type": "json_object"}
+    response = _client(provider).chat.completions.create(
+        model=provider.model, messages=messages, temperature=temperature, **options)
+    return response.choices[0].message.content or ""
+
+
+_last_provider = threading.local()  # per request thread
+
+
+def ai_chat(messages: list, *, temperature: float, max_tokens: int,
+            json_mode: bool = False) -> tuple[str, Provider]:
+    """Ask the first model that isn't rate limited. Returns (text, the provider that answered).
+
+    Raises AIRateLimited when every model is rate limited (with the soonest wait),
+    or AnalysisError when the primary model fails for another reason.
+    """
+    chain = ai_providers()
+    if not chain:
+        raise AnalysisError("AI is off: set GROQ_API_KEY on the server.")
+    waits, fallback_error = [], None
+    for index, provider in enumerate(chain):
+        paused = _paused_wait(provider.id)
+        if paused:
+            waits.append(paused)
+            continue
+        try:
+            return _call(provider, messages, temperature, max_tokens, json_mode), provider
+        except Exception as exc:  # the SDK raises many error types
+            wait = ai_wait_info(exc)
+            if wait:
+                note_ai_wait(provider.id, wait)
+                waits.append(wait)
+                continue
+            message = explain_ai_error(exc, provider.model, provider.key, provider.name)
+            if index == 0:
+                raise AnalysisError(message) from exc  # a real problem with the main model
+            fallback_error = fallback_error or message  # a broken fallback: try the next one
+    if waits:
+        soonest = min(waits, key=lambda w: w["seconds"])
+        raise AIRateLimited(rate_limit_message(soonest), soonest)
+    raise AnalysisError(fallback_error or "The AI did not answer. Try again.")
 
 
 _DURATION = re.compile(r"try again in\s+((?:\d+(?:\.\d+)?(?:h|ms|m|s))+)", re.I)
@@ -471,20 +558,29 @@ def ai_wait_info(exc: Exception) -> dict | None:
 
 # While Groq says to wait, skip calling it: the answer would be the same error,
 # and every refused request can push the reset further away.
-_ai_paused = {"until": 0.0, "scope": "minute"}
+_ai_paused: dict = {}  # provider id -> (until timestamp, scope)
 
 
-def note_ai_wait(wait: dict) -> None:
-    _ai_paused.update(until=time.time() + wait["seconds"], scope=wait["scope"])
+def note_ai_wait(provider_id: str, wait: dict) -> None:
+    _ai_paused[provider_id] = (time.time() + wait["seconds"], wait["scope"])
+
+
+def _paused_wait(provider_id: str) -> dict | None:
+    until, scope = _ai_paused.get(provider_id, (0.0, "minute"))
+    left = until - time.time()
+    if left <= 0:
+        return None
+    return {"seconds": max(1, int(left + 0.999)), "scope": scope,
+            "until": datetime.fromtimestamp(until, timezone.utc).isoformat()}
 
 
 def current_ai_wait() -> dict | None:
-    left = _ai_paused["until"] - time.time()
-    if left <= 0:
+    """The soonest wait, but only when every model in the chain is rate limited."""
+    chain = ai_providers()
+    waits = [_paused_wait(p.id) for p in chain]
+    if not chain or not all(waits):
         return None
-    seconds = max(1, int(left + 0.999))
-    return {"seconds": seconds, "scope": _ai_paused["scope"],
-            "until": datetime.fromtimestamp(_ai_paused["until"], timezone.utc).isoformat()}
+    return min(waits, key=lambda w: w["seconds"])
 
 
 def rate_limit_message(wait: dict) -> str:
@@ -495,7 +591,7 @@ def rate_limit_message(wait: dict) -> str:
     return f"{limit} used up. The AI will be ready again in about {when}."
 
 
-def explain_ai_error(exc: Exception, model: str, key: str = "") -> str:
+def explain_ai_error(exc: Exception, model: str, key: str = "", provider: str = "Groq") -> str:
     """Turn an SDK error into a message a user can act on, never including the key."""
     name = type(exc).__name__
     status = getattr(exc, "status_code", None)
@@ -511,11 +607,16 @@ def explain_ai_error(exc: Exception, model: str, key: str = "") -> str:
         413: "The request was too large for this model or for your Groq plan's per-minute token limit. Try again in a minute, or send less code.",
         429: "Groq's rate limit or daily quota was reached. Wait a minute and try again.",
     }.get(status)
+    if provider != "Groq":
+        advice = {
+            401: "Ollama rejected the key. Check OLLAMA_API_KEY (ollama.com/settings/keys).",
+            404: f"Ollama has no model called '{model}'. Check OLLAMA_MODEL, or run 'ollama pull {model}'.",
+        }.get(status)
     if advice is None and name in ("APIConnectionError", "APITimeoutError"):
-        advice = "Could not reach Groq. Check the server's internet connection and try again."
+        advice = f"Could not reach {provider}. Check the server's internet connection and try again."
     if advice is None:
         advice = "Check the key, model name, quota and connection."
-    return f"AI review failed ({name}{f', HTTP {status}' if status else ''}). {advice}\nGroq said: {detail}"
+    return f"AI review failed ({name}{f', HTTP {status}' if status else ''}). {advice}\n{provider} said: {detail}"
 
 
 def check_ai() -> int:
@@ -545,6 +646,7 @@ def check_ai() -> int:
         print(explain_ai_error(exc, model, key))
         return 1
     print("AI review is ready.")
+    print("Models tried in order:", " -> ".join(p.label for p in ai_providers()))
     return 0
 
 
@@ -586,7 +688,8 @@ def analyze_repository(repository: str, *, use_ai: bool = True,
         "review": review,
         "ai_ok": ai_ok,
         "ai_wait": ai_wait,
-        "model": model_name() if use_ai else None,
+        "model": (last_answer_model()[0] or model_name()) if use_ai else None,
+        "ai_fallback": last_answer_model()[1] if use_ai else False,
     }
 
 

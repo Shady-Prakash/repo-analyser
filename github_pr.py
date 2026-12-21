@@ -6,36 +6,22 @@ fork if needed -> create a tree and commit -> create a branch -> open the pull r
 from __future__ import annotations
 
 import json
-import os
 import time
 from datetime import datetime, timezone
-from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+import config
 from analyser import AnalysisError, github_request
 
-AUTHORIZE_URL = "https://github.com/login/oauth/authorize"
-TOKEN_URL = "https://github.com/login/oauth/access_token"
 # public_repo: create forks, branches, commits and pull requests on public repositories.
 OAUTH_SCOPE = "public_repo"
 FORK_WAIT_SECONDS = 40
 
 
-ENV_FILE = Path(__file__).with_name(".env")
-
-
 def setting(name: str) -> str:
-    """Environment first, then .env read fresh, so keys added later work without a restart."""
-    value = (os.getenv(name) or "").strip()
-    if not value and ENV_FILE.exists():
-        try:
-            from dotenv import dotenv_values
-            value = (dotenv_values(ENV_FILE).get(name) or "").strip()
-        except ImportError:
-            pass
-    return value
+    return config.get(name)
 
 
 def oauth_configured() -> bool:
@@ -43,7 +29,7 @@ def oauth_configured() -> bool:
 
 
 def authorize_url(state: str, redirect_uri: str) -> str:
-    return AUTHORIZE_URL + "?" + urlencode({
+    return config.get("GITHUB_URL").rstrip("/") + "/login/oauth/authorize?" + urlencode({
         "client_id": setting("GITHUB_CLIENT_ID"),
         "redirect_uri": redirect_uri,
         "scope": OAUTH_SCOPE,
@@ -60,7 +46,7 @@ def exchange_code(code: str, redirect_uri: str) -> str:
         "code": code,
         "redirect_uri": redirect_uri,
     }).encode()
-    request = Request(TOKEN_URL, data=data, method="POST",
+    request = Request(config.get("GITHUB_URL").rstrip("/") + "/login/oauth/access_token", data=data, method="POST",
                       headers={"Accept": "application/json", "User-Agent": "python-repository-analyser"})
     try:
         with urlopen(request, timeout=20) as response:
