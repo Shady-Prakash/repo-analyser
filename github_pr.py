@@ -9,6 +9,7 @@ import json
 import os
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -22,13 +23,28 @@ OAUTH_SCOPE = "public_repo"
 FORK_WAIT_SECONDS = 40
 
 
+ENV_FILE = Path(__file__).with_name(".env")
+
+
+def setting(name: str) -> str:
+    """Environment first, then .env read fresh, so keys added later work without a restart."""
+    value = (os.getenv(name) or "").strip()
+    if not value and ENV_FILE.exists():
+        try:
+            from dotenv import dotenv_values
+            value = (dotenv_values(ENV_FILE).get(name) or "").strip()
+        except ImportError:
+            pass
+    return value
+
+
 def oauth_configured() -> bool:
-    return bool(os.getenv("GITHUB_CLIENT_ID") and os.getenv("GITHUB_CLIENT_SECRET"))
+    return bool(setting("GITHUB_CLIENT_ID") and setting("GITHUB_CLIENT_SECRET"))
 
 
 def authorize_url(state: str, redirect_uri: str) -> str:
     return AUTHORIZE_URL + "?" + urlencode({
-        "client_id": os.getenv("GITHUB_CLIENT_ID", ""),
+        "client_id": setting("GITHUB_CLIENT_ID"),
         "redirect_uri": redirect_uri,
         "scope": OAUTH_SCOPE,
         "state": state,
@@ -39,8 +55,8 @@ def authorize_url(state: str, redirect_uri: str) -> str:
 def exchange_code(code: str, redirect_uri: str) -> str:
     """Swap the one-time code from GitHub's redirect for an access token."""
     data = urlencode({
-        "client_id": os.getenv("GITHUB_CLIENT_ID", ""),
-        "client_secret": os.getenv("GITHUB_CLIENT_SECRET", ""),
+        "client_id": setting("GITHUB_CLIENT_ID"),
+        "client_secret": setting("GITHUB_CLIENT_SECRET"),
         "code": code,
         "redirect_uri": redirect_uri,
     }).encode()
@@ -59,7 +75,8 @@ def exchange_code(code: str, redirect_uri: str) -> str:
 
 def get_user(token: str) -> dict:
     user, _ = github_request("user", token=token)
-    return {"login": user.get("login"), "avatar_url": user.get("avatar_url"), "url": user.get("html_url")}
+    return {"login": user.get("login"), "name": user.get("name") or "",
+            "avatar_url": user.get("avatar_url"), "url": user.get("html_url")}
 
 
 def _wait_for_fork(full_name: str, token: str) -> None:

@@ -803,21 +803,53 @@ function rememberPendingFix() {
   } catch { /* private mode: they'll just regenerate */ }
 }
 
+const ICONS = {
+  chevron: '<svg class="chev" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 4.5 6 7.5l3-3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  user: '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="5.5" r="2.8" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M2.8 14c.6-2.6 2.7-4 5.2-4s4.6 1.4 5.2 4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
+  pulls: '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="4" cy="3.5" r="1.8" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="4" cy="12.5" r="1.8" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="12" cy="12.5" r="1.8" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M4 5.3v5.4M12 10.7V6.5a2 2 0 0 0-2-2H7.5m1.5-2-2 2 2 2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  signOut: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 2.5H3.5a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1H6M10.5 11 13.5 8l-3-3M13.5 8H6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  external: '<svg class="ext" viewBox="0 0 12 12" aria-hidden="true"><path d="M4.5 2.5h5v5M9.5 2.5 3 9" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+};
+
+function avatarHtml(user, large = false) {
+  const cls = large ? "avatar lg" : "avatar";
+  if (/^https:\/\/avatars\.githubusercontent\.com\//.test(user.avatar_url || "")) {
+    const src = new URL(user.avatar_url);
+    src.searchParams.set("s", large ? "80" : "52");
+    return `<img class="${cls}" src="${escapeHtml(src.href)}" alt="">`;
+  }
+  return `<span class="${cls}" aria-hidden="true">${escapeHtml((user.login || "?")[0].toUpperCase())}</span>`;
+}
+
+let closeProfileMenu = () => {};
+
 function renderAccount() {
   const box = $("account");
+  closeProfileMenu();
   if (account.signed_in && account.user) {
     const u = account.user;
-    const avatar = /^https:\/\/avatars\.githubusercontent\.com\//.test(u.avatar_url || "")
-      ? `<img src="${escapeHtml(u.avatar_url)}" alt="">` : "";
-    box.innerHTML = `${avatar}<a class="who" href="https://github.com/${encodeURIComponent(u.login)}" target="_blank" rel="noopener noreferrer">${escapeHtml(u.login)}</a>
-      <button type="button" id="sign-out" class="linkish">Sign out</button>`;
-    $("sign-out").addEventListener("click", async () => {
-      await fetch("/auth/logout", { method: "POST", headers: { "X-Requested-With": "repo-analyser" } }).catch(() => {});
-      account = { ...account, signed_in: false, user: null };
-      renderAccount();
-      renderPrBox();
-      toast("Signed out");
-    });
+    const profile = `https://github.com/${encodeURIComponent(u.login)}`;
+    const pulls = `https://github.com/pulls?q=${encodeURIComponent(`is:pr author:${u.login} head:repo-analyser`)}`;
+    box.innerHTML = `
+      <button type="button" class="profile-btn" id="profile-btn" aria-haspopup="menu" aria-expanded="false"
+              aria-controls="profile-menu" title="Signed in as ${escapeHtml(u.login)}">
+        ${avatarHtml(u)}<span class="who">${escapeHtml(u.login)}</span>${ICONS.chevron}
+      </button>
+      <div class="menu" id="profile-menu" role="menu" aria-label="Account" hidden>
+        <div class="menu-head">
+          ${avatarHtml(u, true)}
+          <div class="names">
+            <strong>${escapeHtml(u.name || u.login)}</strong>
+            <span>@${escapeHtml(u.login)}</span>
+          </div>
+        </div>
+        <hr>
+        <a class="menu-item" role="menuitem" href="${profile}" target="_blank" rel="noopener noreferrer">${ICONS.user}Your GitHub profile${ICONS.external}</a>
+        <a class="menu-item" role="menuitem" href="${pulls}" target="_blank" rel="noopener noreferrer">${ICONS.pulls}Your fix pull requests${ICONS.external}</a>
+        <hr>
+        <button type="button" class="menu-item danger" role="menuitem" id="sign-out">${ICONS.signOut}Sign out</button>
+      </div>`;
+    setupProfileMenu();
   } else if (account.sign_in_available) {
     box.innerHTML = `<a id="sign-in" class="ghost signin-btn" href="/auth/login">${GITHUB_ICON} Sign in</a>`;
     $("sign-in").addEventListener("click", (e) => {
@@ -828,6 +860,58 @@ function renderAccount() {
   } else {
     box.innerHTML = "";
   }
+}
+
+function setupProfileMenu() {
+  const button = $("profile-btn");
+  const menu = $("profile-menu");
+  const items = () => [...menu.querySelectorAll(".menu-item:not([disabled])")];
+
+  const onOutside = (e) => { if (!menu.contains(e.target) && !button.contains(e.target)) close(); };
+  const onKey = (e) => {
+    if (e.key === "Escape") { close(); button.focus(); return; }
+    if (!menu.contains(document.activeElement) && e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+    const list = items();
+    const i = list.indexOf(document.activeElement);
+    if (e.key === "ArrowDown") { e.preventDefault(); list[(i + 1) % list.length].focus(); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); list[(i - 1 + list.length) % list.length].focus(); }
+    else if (e.key === "Home") { e.preventDefault(); list[0].focus(); }
+    else if (e.key === "End") { e.preventDefault(); list[list.length - 1].focus(); }
+    else if (e.key === "Tab" && menu.contains(document.activeElement)) close();
+  };
+  function open(focusFirst) {
+    menu.hidden = false;
+    button.setAttribute("aria-expanded", "true");
+    document.addEventListener("pointerdown", onOutside);
+    document.addEventListener("keydown", onKey);
+    if (focusFirst) items()[0].focus();
+  }
+  function close() {
+    if (menu.hidden) return;
+    menu.hidden = true;
+    button.setAttribute("aria-expanded", "false");
+    document.removeEventListener("pointerdown", onOutside);
+    document.removeEventListener("keydown", onKey);
+  }
+  closeProfileMenu = close;
+
+  button.addEventListener("click", (e) => (menu.hidden ? open(e.detail === 0) : close()));
+  button.addEventListener("keydown", (e) => {
+    if ((e.key === "ArrowDown" || e.key === "ArrowUp") && menu.hidden) { e.preventDefault(); e.stopPropagation(); open(true); }
+  });
+  menu.querySelectorAll("a.menu-item").forEach((a) => a.addEventListener("click", close));
+
+  $("sign-out").addEventListener("click", async (e) => {
+    const item = e.currentTarget;
+    item.disabled = true;
+    item.lastChild.textContent = "Signing out…";
+    await fetch("/auth/logout", { method: "POST", headers: { "X-Requested-With": "repo-analyser" } }).catch(() => {});
+    account = { ...account, signed_in: false, user: null };
+    renderAccount();
+    renderPrBox();
+    toast("Signed out of GitHub on Repo Analyser");
+    $("sign-in")?.focus();
+  });
 }
 
 async function loadAccount() {

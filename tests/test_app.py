@@ -15,6 +15,15 @@ FAKE_REPORT = {
 
 
 @pytest.fixture(autouse=True)
+def no_local_env_file(monkeypatch, tmp_path):
+    # Keep tests independent of the developer's real .env.
+    import github_pr
+    monkeypatch.setattr(github_pr, "ENV_FILE", tmp_path / "missing.env")
+    for key in ("GITHUB_CLIENT_ID", "GITHUB_CLIENT_SECRET", "PUBLIC_URL"):
+        monkeypatch.delenv(key, raising=False)
+
+
+@pytest.fixture(autouse=True)
 def reset_state():
     app_module._hits.clear()
     app_module._cache.clear()

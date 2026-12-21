@@ -190,7 +190,7 @@ def is_https(request: Request) -> bool:
 
 
 def callback_url(request: Request) -> str:
-    base = os.getenv("PUBLIC_URL", "").rstrip("/")
+    base = github_pr.setting("PUBLIC_URL").rstrip("/")
     if not base:
         host = request.headers.get("host", "127.0.0.1:8000")
         base = f"{'https' if is_https(request) else 'http'}://{host}"
