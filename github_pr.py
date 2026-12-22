@@ -59,10 +59,52 @@ def exchange_code(code: str, redirect_uri: str) -> str:
     return token
 
 
-def get_user(token: str) -> dict:
-    user, _ = github_request("user", token=token)
+def get_user(token: str, scopes: list | None = None) -> dict:
+    """The signed-in user. Pass a list as `scopes` to receive the token's OAuth scopes."""
+    headers: dict = {}
+    user, _ = github_request("user", token=token, response_headers=headers)
+    if scopes is not None and "x-oauth-scopes" in headers:
+        scopes.extend(s.strip() for s in headers["x-oauth-scopes"].split(",") if s.strip())
     return {"login": user.get("login"), "name": user.get("name") or "",
             "avatar_url": user.get("avatar_url"), "url": user.get("html_url")}
+
+
+class PullRequestError(AnalysisError):
+    """A step of opening the pull request failed; the message says which and what to do."""
+
+
+def _step(label: str, advice_404: str, call):
+    """Run one GitHub call of the flow, naming the step and the likely fix if it fails."""
+    try:
+        return call()
+    except PullRequestError:
+        raise
+    except AnalysisError as exc:
+        status = getattr(exc, "status", None)
+        detail = str(exc)
+        if status == 404:
+            detail = advice_404
+        elif status == 403:
+            detail = ("GitHub refused access. If this repository belongs to an organisation, an owner may need "
+                      "to approve Repo Analyser under the organisation's Settings → Third-party access. " + detail)
+        error = PullRequestError(f"Couldn't open the pull request: GitHub said “not found” while {label}. {detail}"
+                                 if status == 404 else f"Couldn't open the pull request while {label}. {detail}")
+        error.status = status
+        raise error from exc
+
+
+def _when_fork_is_ready(forked: bool, call):
+    """A just-created fork can be read before it accepts writes: retry those for a while."""
+    if not forked:
+        return call()
+    deadline = time.monotonic() + FORK_WAIT_SECONDS
+    while True:
+        try:
+            return call()
+        except AnalysisError as exc:
+            if getattr(exc, "status", None) not in (404, 409) or time.monotonic() > deadline:
+                raise
+            time.sleep(2)
 
 
 def _wait_for_fork(full_name: str, token: str) -> None:
@@ -96,17 +138,32 @@ def open_pull_request(token: str, proposal: dict, changes: dict, commit_message:
     if not changes:
         raise AnalysisError("No changes to commit.")
     repo, base_branch, base_sha = proposal["repository"], proposal["branch"], proposal["base_sha"]
-    user = get_user(token)
+    scopes: list = []
+    user = get_user(token, scopes)
     login = user["login"]
+    # GitHub answers "not found" to writes the token isn't allowed to make, so check up front.
+    if scopes and not {"public_repo", "repo"} & set(scopes):
+        raise PullRequestError("Your GitHub sign-in isn't allowed to create pull requests (it's missing the "
+                               "public_repo permission). Sign out, sign in again and approve the access.")
 
-    info, _ = github_request(f"repos/{repo}", token=token)
+    info, _ = _step("reading the repository", f"Check that {repo} still exists and is public.",
+                    lambda: github_request(f"repos/{repo}", token=token))
     can_push = bool((info.get("permissions") or {}).get("push"))
+    in_org = (info.get("owner") or {}).get("type") == "Organization"
+    write_404 = (f"Your sign-in can read {repo} but GitHub didn't let it write there. "
+                 + ("An owner of the organisation may need to approve Repo Analyser under Settings → "
+                    "Third-party access. " if in_org else "")
+                 + "Try signing out and in again.")
 
     target, forked = repo, False
     if not can_push:
-        fork, _ = github_request(f"repos/{repo}/forks", method="POST", token=token,
-                                 body={"default_branch_only": True})
+        fork, _ = _step("creating your fork", f"GitHub wouldn't fork {repo}: forking may be turned off for it.",
+                        lambda: github_request(f"repos/{repo}/forks", method="POST", token=token,
+                                               body={"default_branch_only": True}))
         target, forked = fork["full_name"], True
+        login = (fork.get("owner") or {}).get("login") or login
+        write_404 = (f"Your new fork {target} wasn't ready for changes yet. Wait a minute and try again; "
+                     "your selection is kept.")
         _wait_for_fork(target, token)
         try:  # make sure the fork has the commit we built the fixes on
             github_request(f"repos/{target}/merge-upstream", method="POST", token=token,
@@ -114,23 +171,35 @@ def open_pull_request(token: str, proposal: dict, changes: dict, commit_message:
         except AnalysisError:
             pass
 
-    base_commit, _ = github_request(f"repos/{target}/git/commits/{base_sha}", token=token)
-    tree, _ = github_request(f"repos/{target}/git/trees", method="POST", token=token, body={
-        "base_tree": base_commit["tree"]["sha"],
-        "tree": [{"path": path, "mode": proposal["modes"].get(path, "100644"),
-                  "type": "blob", "content": content} for path, content in sorted(changes.items())],
-    })
-    commit, _ = github_request(f"repos/{target}/git/commits", method="POST", token=token, body={
-        "message": commit_message, "tree": tree["sha"], "parents": [base_sha],
-    })
+    ready = lambda call: _when_fork_is_ready(forked, call)  # noqa: E731
+    base_commit, _ = _step(
+        "finding the commit the fixes were made on",
+        f"The commit {base_sha[:7]} isn't in {target} any more: the branch may have been force-pushed. "
+        "Run Fix with AI again.",
+        lambda: ready(lambda: github_request(f"repos/{target}/git/commits/{base_sha}", token=token)))
+    tree, _ = _step("saving the changed files", write_404, lambda: ready(lambda: github_request(
+        f"repos/{target}/git/trees", method="POST", token=token, body={
+            "base_tree": base_commit["tree"]["sha"],
+            "tree": [{"path": path, "mode": proposal["modes"].get(path, "100644"),
+                      "type": "blob", "content": content} for path, content in sorted(changes.items())],
+        })))
+    commit, _ = _step("creating the commit", write_404, lambda: ready(lambda: github_request(
+        f"repos/{target}/git/commits", method="POST", token=token, body={
+            "message": commit_message, "tree": tree["sha"], "parents": [base_sha],
+        })))
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    branch = _create_branch(target, f"repo-analyser/fixes-{stamp}", commit["sha"], token)
+    branch = _step("creating the branch", write_404,
+                   lambda: ready(lambda: _create_branch(target, f"repo-analyser/fixes-{stamp}", commit["sha"], token)))
 
-    pr, _ = github_request(f"repos/{repo}/pulls", method="POST", token=token, body={
-        "title": title, "body": body, "base": base_branch,
-        "head": f"{login}:{branch}" if forked else branch,
-        "maintainer_can_modify": True,
-    })
+    pr, _ = _step(
+        "opening the pull request",
+        f"GitHub couldn't open a pull request on {repo}"
+        + (f" from {login}:{branch}" if forked else "") + ". Pull requests may be turned off for it.",
+        lambda: github_request(f"repos/{repo}/pulls", method="POST", token=token, body={
+            "title": title, "body": body, "base": base_branch,
+            "head": f"{login}:{branch}" if forked else branch,
+            "maintainer_can_modify": True,
+        }))
     return {"url": pr["html_url"], "number": pr["number"], "branch": branch,
             "head_repository": target, "forked": forked, "commit": commit["sha"]}

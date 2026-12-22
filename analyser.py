@@ -74,10 +74,11 @@ def repository_name(value: str) -> str:
 
 
 def github_request(path: str, *, method: str = "GET", body=None,
-                   token: str | None = None) -> tuple[object, str]:
+                   token: str | None = None, response_headers: dict | None = None) -> tuple[object, str]:
     """Call the GitHub API (path relative to api.github.com). Returns (json, Link header).
 
     Reads use the server's GITHUB_TOKEN. Writes pass the signed-in user's token.
+    Pass a dict as `response_headers` to receive the response's headers (lower-case names).
     """
     headers = {
         "Accept": "application/vnd.github+json",
@@ -95,6 +96,8 @@ def github_request(path: str, *, method: str = "GET", body=None,
     request = Request(api + path, data=data, headers=headers, method=method)
     try:
         with urlopen(request, timeout=30) as response:
+            if response_headers is not None:
+                response_headers.update({k.lower(): v for k, v in response.headers.items()})
             raw = response.read()
             return (json.loads(raw) if raw else []), response.headers.get("Link", "")
     except HTTPError as exc:

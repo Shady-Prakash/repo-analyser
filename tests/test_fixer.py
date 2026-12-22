@@ -246,19 +246,29 @@ def test_generate_fixes_end_to_end(monkeypatch):
 class FakeGitHub:
     """Records calls and answers like GitHub for the pull request flow."""
 
-    def __init__(self, can_push):
-        self.can_push = can_push
+    def __init__(self, can_push, scopes="public_repo, read:user", org=False, fail=None):
+        self.can_push, self.scopes, self.org = can_push, scopes, org
+        self.fail = dict(fail or {})   # path suffix -> how many times to answer 404 first
         self.calls = []
 
-    def __call__(self, path, method="GET", body=None, token=None):
+    def __call__(self, path, method="GET", body=None, token=None, response_headers=None):
         assert token == "user-token"
         self.calls.append((method, path, body))
+        for suffix, times in self.fail.items():
+            if path.endswith(suffix) and method == "POST" and times:
+                self.fail[suffix] = times - 1
+                error = github_pr.AnalysisError("GitHub HTTP 404. Not Found")
+                error.status = 404
+                raise error
         if path == "user":
+            if response_headers is not None and self.scopes is not None:
+                response_headers["x-oauth-scopes"] = self.scopes
             return {"login": "amy", "avatar_url": "", "html_url": ""}, ""
         if path == "repos/o/r":
-            return {"permissions": {"push": self.can_push}}, ""
+            return {"permissions": {"push": self.can_push},
+                    "owner": {"type": "Organization" if self.org else "User"}}, ""
         if path == "repos/o/r/forks":
-            return {"full_name": "amy/r"}, ""
+            return {"full_name": "amy-dev/r", "owner": {"login": "amy-dev"}}, ""
         if path.endswith("/git/commits/abc1234def"):
             return {"tree": {"sha": "tree0"}}, ""
         if path.endswith("/git/trees"):
@@ -280,7 +290,7 @@ def test_open_pull_request(monkeypatch, can_push):
     result = github_pr.open_pull_request("user-token", proposal, {"app.py": "new"}, "msg", "Title", "Body")
 
     assert result["url"] == "https://github.com/o/r/pull/7" and result["forked"] is (not can_push)
-    target = "o/r" if can_push else "amy/r"
+    target = "o/r" if can_push else "amy-dev/r"
     tree_call = next(c for c in fake.calls if c[1] == f"repos/{target}/git/trees")
     assert tree_call[2]["base_tree"] == "tree0"
     assert tree_call[2]["tree"] == [{"path": "app.py", "mode": "100644", "type": "blob", "content": "new"}]
@@ -288,8 +298,38 @@ def test_open_pull_request(monkeypatch, can_push):
     assert commit_call[2]["parents"] == ["abc1234def"]
     pr_call = next(c for c in fake.calls if c[1] == "repos/o/r/pulls")
     assert pr_call[2]["base"] == "main"
-    assert pr_call[2]["head"] == (result["branch"] if can_push else f"amy:{result['branch']}")
+    # The head names the fork's owner, which needn't match the login.
+    assert pr_call[2]["head"] == (result["branch"] if can_push else f"amy-dev:{result['branch']}")
     assert any(c[1] == "repos/o/r/forks" for c in fake.calls) is (not can_push)
+
+
+def test_missing_permission_is_caught_before_writing(monkeypatch):
+    fake = FakeGitHub(True, scopes="read:user")
+    monkeypatch.setattr(github_pr, "github_request", fake)
+    with pytest.raises(github_pr.PullRequestError, match="public_repo permission"):
+        github_pr.open_pull_request("user-token", proposal_with({"findings": []}), {"app.py": "new"}, "m", "T", "B")
+    assert not any(method == "POST" for method, _, _ in fake.calls)
+
+
+def test_new_fork_gets_time_to_accept_writes(monkeypatch):
+    fake = FakeGitHub(False, fail={"/git/trees": 2})
+    monkeypatch.setattr(github_pr, "github_request", fake)
+    monkeypatch.setattr(github_pr.time, "sleep", lambda s: None)
+    result = github_pr.open_pull_request("user-token", proposal_with({"findings": []}), {"app.py": "new"}, "m", "T", "B")
+    assert result["number"] == 7
+    assert sum(1 for m, path, _ in fake.calls if path.endswith("/git/trees")) == 3
+
+
+def test_write_404_names_the_step_and_what_to_do(monkeypatch):
+    fake = FakeGitHub(True, org=True, fail={"/git/trees": 99})
+    monkeypatch.setattr(github_pr, "github_request", fake)
+    with pytest.raises(github_pr.PullRequestError) as caught:
+        github_pr.open_pull_request("user-token", proposal_with({"findings": []}), {"app.py": "new"}, "m", "T", "B")
+    message = str(caught.value)
+    assert "while saving the changed files" in message
+    assert "Third-party access" in message and "Check that it is public" not in message
+    # Your own repository isn't a new fork: no waiting and retrying.
+    assert sum(1 for m, path, _ in fake.calls if path.endswith("/git/trees")) == 1
 
 
 def test_branch_name_retries_when_taken(monkeypatch):
