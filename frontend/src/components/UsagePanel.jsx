@@ -35,7 +35,7 @@ export default function UsagePanel() {
 
   useEffect(() => {
     if (!visible) return undefined;
-    load();
+    load();   // eslint-disable-line react-hooks/set-state-in-effect -- fetching is what this effect is for
     const id = setInterval(load, REFRESH_MS);
     return () => { clearInterval(id); abort.current?.abort(); };
   }, [visible, load]);

@@ -4,7 +4,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import app as app_module
-from analyser import AnalysisError
+from errors import AnalysisError
 
 FAKE_REPORT = {
     "generated_utc": "2026-01-01T00:00:00+00:00",
@@ -18,8 +18,9 @@ FAKE_REPORT = {
 
 @pytest.fixture(autouse=True)
 def reset_state():
-    app_module._hits.clear()
-    app_module._cache.clear()
+    for store in (app_module._limits, app_module._cache, app_module._proposals,
+                  app_module._sessions, app_module._oauth_states):
+        store.clear()
 
 
 @pytest.fixture
@@ -142,8 +143,7 @@ PROPOSAL = {
 
 @pytest.fixture
 def signed_in(client):
-    import time as _time
-    app_module._sessions["sid1"] = {"token": "tok", "user": {"login": "amy"}, "expires": _time.time() + 60}
+    app_module._sessions["sid1"] = {"token": "tok", "user": {"login": "amy"}}
     client.cookies.set(app_module.SESSION_COOKIE, "sid1")
     yield client
     app_module._sessions.clear()
@@ -226,8 +226,46 @@ def test_me_and_login_redirect(client, monkeypatch):
     assert response.headers["location"].startswith("https://github.com/login/oauth/authorize?client_id=cid")
     assert "scope=public_repo" in response.headers["location"]
     state = next(iter(app_module._oauth_states))
-    assert app_module._oauth_states[state][0] == "/"  # off-site redirect was dropped
+    assert app_module._oauth_states[state] == "/"  # off-site redirect was dropped
     app_module._oauth_states.clear()
+
+
+def test_oauth_state_works_once(client, monkeypatch):
+    app_module._oauth_states["st"] = "/"
+    monkeypatch.setattr(github_pr, "exchange_code", lambda code, uri: "tok")
+    monkeypatch.setattr(github_pr, "get_user", lambda token: {"login": "amy"})
+    params = {"code": "c", "state": "st"}
+    assert client.get("/auth/callback", params=params, follow_redirects=False).headers["location"] == "/"
+    assert client.get("/auth/callback", params=params, follow_redirects=False).headers["location"] == "/?signin=failed"
+
+
+def test_expired_session_is_signed_out(client, monkeypatch):
+    app_module._sessions.put("old", {"token": "tok", "user": {"login": "amy"}}, ttl=-1)
+    client.cookies.set(app_module.SESSION_COOKIE, "old")
+    assert client.get("/api/me").json()["signed_in"] is False
+
+
+@pytest.mark.parametrize("hops, header, expected", [
+    (1, "6.6.6.6, 10.0.0.9", "10.0.0.9"),     # the proxy's entry, not the one the client made up
+    (1, "10.0.0.9", "10.0.0.9"),
+    (2, "6.6.6.6, 1.2.3.4, 10.0.0.9", "1.2.3.4"),
+    (0, "6.6.6.6", "testclient"),             # no trusted proxy: ignore the header
+    (1, "", "testclient"),
+])
+def test_client_ip_trusts_only_proxy_entries(monkeypatch, hops, header, expected):
+    from starlette.requests import Request
+    monkeypatch.setenv("TRUSTED_PROXY_HOPS", str(hops))
+    headers = [(b"x-forwarded-for", header.encode())] if header else []
+    request = Request({"type": "http", "headers": headers, "client": ("testclient", 50000)})
+    assert app_module.client_ip(request) == expected
+
+
+def test_rate_limit_cannot_be_dodged_with_a_fake_forwarded_for(client, monkeypatch):
+    monkeypatch.setattr(app_module, "analyze_repository", lambda *a, **k: {**FAKE_REPORT, "ai_ok": False})
+    codes = [client.post("/api/analyze", json={"repository": f"o/r{i}", "use_ai": True},
+                         headers={"X-Forwarded-For": f"9.9.9.{i}, 10.0.0.1"}).status_code
+             for i in range(app_module.RATE_LIMIT + 1)]
+    assert codes[-1] == 429
 
 
 def test_callback_rejects_unknown_state(client):
@@ -236,8 +274,7 @@ def test_callback_rejects_unknown_state(client):
 
 
 def test_callback_signs_in(client, monkeypatch):
-    import time as _time
-    app_module._oauth_states["st"] = ("/?repo=o/r&tab=fix", _time.time() + 60)
+    app_module._oauth_states["st"] = "/?repo=o/r&tab=fix"
     monkeypatch.setattr(github_pr, "exchange_code", lambda code, uri: "tok")
     monkeypatch.setattr(github_pr, "get_user", lambda token: {"login": "amy", "avatar_url": "", "url": ""})
     response = client.get("/auth/callback", params={"code": "c", "state": "st"}, follow_redirects=False)

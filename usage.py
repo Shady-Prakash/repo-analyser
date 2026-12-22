@@ -182,6 +182,11 @@ def _next_midnight() -> str:
 ROLES = ("Main model", "Backup", "Last backup")
 
 
+def role(index: int) -> str:
+    """What a model's place in the chain means: the first is the main one, the last ones back it up."""
+    return ROLES[min(index, len(ROLES) - 1)]
+
+
 def snapshot(chain, login: str | None, paused=lambda provider_id: None) -> dict:
     """Usage and limits for every model in the chain, for the usage page."""
     configured = configured_daily_limits()
@@ -202,7 +207,7 @@ def snapshot(chain, login: str | None, paused=lambda provider_id: None) -> dict:
                 "id": provider.id,
                 "label": provider.label,
                 "provider": provider.name,
-                "role": ROLES[min(index, len(ROLES) - 1)] if index < 2 else ROLES[2],
+                "role": role(index),
                 "tokens_today": used,
                 "tokens_counted_here": ours,
                 "prompt_tokens": rec.get("prompt_tokens", 0),

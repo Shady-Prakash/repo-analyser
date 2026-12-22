@@ -5,11 +5,8 @@ Run locally:  uvicorn app:app --reload
 from __future__ import annotations
 
 import secrets
-import threading
-import time
-from collections import defaultdict, deque
 from pathlib import Path
-from typing import List, Optional
+from typing import Optional   # pydantic models need it on Python 3.9
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -17,13 +14,15 @@ from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-import analyser
+import ai
 import config as settings
 import fixer
 import github_pr
 import usage
-from analyser import (LIST_KINDS, MAX_PAGE, AnalysisError, analyze_repository,
-                      list_page, model_name, repository_name)
+from store import ExpiringStore, LRUCache, RateLimiter
+from analyser import analyze_repository
+from errors import AIRateLimited, AnalysisError
+from github_api import LIST_KINDS, MAX_PAGE, list_page, repository_name
 
 STATIC_DIR = Path(__file__).parent / "static"
 RATE_LIMIT = settings.get_int("RATE_LIMIT_PER_MINUTE")
@@ -38,12 +37,11 @@ SESSION_COOKIE = "ra_session"
 app = FastAPI(title="GitHub Repository Analyser", docs_url="/api/docs", redoc_url=None)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
-_lock = threading.Lock()
-_hits: dict[tuple, deque] = defaultdict(deque)
-_cache: dict[tuple, tuple[float, dict]] = {}
-_proposals: dict[str, dict] = {}
-_sessions: dict[str, dict] = {}       # session id -> {"token", "user", "expires"}
-_oauth_states: dict[str, tuple] = {}  # state -> (next path, expires)
+_limits = RateLimiter(window=60)
+_cache = LRUCache(ttl=CACHE_SECONDS, max_items=500)
+_proposals = ExpiringStore(ttl=PROPOSAL_SECONDS, max_items=500)    # id -> proposal
+_sessions = ExpiringStore(ttl=SESSION_SECONDS)                     # session id -> {"token", "user"}
+_oauth_states = ExpiringStore(ttl=600)                             # state -> path to return to
 
 
 class FixRequest(BaseModel):
@@ -52,7 +50,7 @@ class FixRequest(BaseModel):
 
 
 class PullRequestRequest(BaseModel):
-    finding_ids: List[str] = Field(..., min_length=1, max_length=fixer.MAX_FINDINGS)
+    finding_ids: list[str] = Field(..., min_length=1, max_length=fixer.MAX_FINDINGS)
     title: Optional[str] = Field(None, max_length=120)
 
 
@@ -64,39 +62,38 @@ class AnalyzeRequest(BaseModel):
 
 
 def client_ip(request: Request) -> str:
-    # Render and most hosts put the real client first in X-Forwarded-For.
-    forwarded = request.headers.get("x-forwarded-for", "")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
+    """The visitor's address, for rate limits.
+
+    Proxies append to X-Forwarded-For, so its *last* TRUSTED_PROXY_HOPS entries were written by
+    proxies we trust; anything before them came from the client and could be made up.
+    """
+    hops = settings.get_int("TRUSTED_PROXY_HOPS")
+    forwarded = [part.strip() for part in request.headers.get("x-forwarded-for", "").split(",") if part.strip()]
+    if hops > 0 and forwarded:
+        return forwarded[-min(hops, len(forwarded))]
     return request.client.host if request.client else "unknown"
 
 
-def check_rate_limit(ip: str, bucket: str = "analyze", limit: int = 0) -> None:
-    limit = limit or RATE_LIMIT
-    now = time.monotonic()
-    with _lock:
-        hits = _hits[(bucket, ip)]
-        while hits and now - hits[0] > 60:
-            hits.popleft()
-        if len(hits) >= limit:
-            what = "analyses" if bucket == "analyze" else "page loads"
-            raise HTTPException(429, f"Limit is {limit} {what} per minute. Wait a moment.")
-        hits.append(now)
+LIMIT_NAMES = {"analyze": "analyses", "list": "page loads", "fixes": "AI fix reviews", "pr": "pull requests"}
 
 
-def cache_get(key: tuple):
-    with _lock:
-        cached = _cache.get(key)
-    if cached and time.monotonic() - cached[0] < CACHE_SECONDS:
-        return cached[1]
-    return None
+def check_rate_limit(request: Request, bucket: str, limit: int) -> None:
+    if not _limits.hit((bucket, client_ip(request)), limit):
+        raise HTTPException(429, f"The limit is {limit} {LIMIT_NAMES[bucket]} per minute. Wait a moment.")
 
 
-def cache_put(key: tuple, value: dict) -> None:
-    with _lock:
-        if len(_cache) > 500:
-            _cache.clear()
-        _cache[key] = (time.monotonic(), value)
+def parse_repository(value: str) -> str:
+    try:
+        return repository_name(value)
+    except AnalysisError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+def pick_model(model_id: str | None) -> None:
+    try:
+        ai.choose_model(model_id)
+    except AnalysisError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 APP_DIR = STATIC_DIR / "app"   # the React build (npm run build in frontend/)
@@ -114,8 +111,8 @@ async def cache_headers(request: Request, call_next):
 def page() -> HTMLResponse:
     index_file = APP_DIR / "index.html"
     if not index_file.exists():
-        return HTMLResponse("<h1>Frontend not built</h1><p>Run <code>cd frontend && npm install && npm run build</code>.</p>",
-                            status_code=503)
+        return HTMLResponse("<h1>Frontend not built</h1>"
+                            "<p>Run <code>cd frontend && npm install && npm run build</code>.</p>", status_code=503)
     # no-cache: always check for a new build, whose asset names change with their content.
     return HTMLResponse(index_file.read_text(encoding="utf-8"), headers={"Cache-Control": "no-cache"})
 
@@ -138,19 +135,18 @@ def healthz():
 
 @app.get("/api/config")
 def config():
-    """Tell the page whether the AI review is available, without exposing the key."""
+    """Tell the page what this server offers, without exposing any key."""
+    chain = ai.all_ai_providers()
     return {
-        "ai_available": bool(analyser.ai_providers()),
-        "model": model_name(),
-        "fallback_models": [p.label for p in analyser.ai_providers()[1:]],
+        "ai_available": bool(chain),
+        "model": ai.model_name(),
+        "fallback_models": [p.label for p in chain[1:]],
         # What the model picker offers, besides "Auto" (the whole chain, in this order).
-        "models": [{"id": p.id, "label": p.label, "provider": p.name,
-                    "role": usage.ROLES[min(i, 2)],
-                    "paused": analyser._paused_wait(p.id)}
-                   for i, p in enumerate(analyser.all_ai_providers())],
+        "models": [{"id": p.id, "label": p.label, "provider": p.name, "role": usage.role(i),
+                    "paused": ai.paused_wait(p.id)} for i, p in enumerate(chain)],
         "rate_limit_per_minute": RATE_LIMIT,
         "cache_minutes": CACHE_SECONDS // 60,
-        "fixes_available": bool(analyser.ai_providers()),
+        "fixes_available": bool(chain),
         "github_sign_in_available": github_pr.oauth_configured(),
     }
 
@@ -159,34 +155,26 @@ def config():
 def analyze(body: AnalyzeRequest, request: Request):
     # A plain `def` runs in FastAPI's thread pool, so slow GitHub/Groq calls
     # do not block other requests.
-    try:
-        repo = repository_name(body.repository)
-    except AnalysisError as exc:
-        raise HTTPException(400, str(exc)) from exc
-
-    try:
-        analyser.choose_model(body.model if body.use_ai else None)
-    except AnalysisError as exc:
-        raise HTTPException(400, str(exc)) from exc
-    picked = analyser.chosen_model.get() if body.use_ai else None
+    repo = parse_repository(body.repository)
+    pick_model(body.model if body.use_ai else None)
+    picked = ai.chosen_model.get() if body.use_ai else None
     key = ("report", repo.lower(), body.use_ai, body.include_samples, picked)
-    cached = cache_get(key)
+    cached = _cache.get(key)
     if cached:
         return {**cached, "cached": True}
 
-    check_rate_limit(client_ip(request))
+    check_rate_limit(request, "analyze", RATE_LIMIT)
+    signed_in_as(request)
     try:
-        signed_in_as(request)
-        report = analyze_repository(repo, use_ai=body.use_ai,
-                                    include_samples=body.include_samples)
+        report = analyze_repository(repo, use_ai=body.use_ai, include_samples=body.include_samples)
     except AnalysisError as exc:
         raise HTTPException(502, str(exc)) from exc
 
-    if report["ai_ok"] or not body.use_ai:
-        cache_put(key, report)
+    if report["ai_ok"] or not body.use_ai:   # a failed review is worth retrying, not caching
+        _cache.put(key, report)
     for kind, listing in report["activity"].items():
         if "error" not in listing:
-            cache_put(("list", repo.lower(), kind, 1), listing)
+            _cache.put(("list", repo.lower(), kind, 1), listing)
     return {**report, "cached": False}
 
 
@@ -198,21 +186,17 @@ def list_items(request: Request,
     """One page of a repository's open issues, open pull requests, workflows or contributors."""
     if kind not in LIST_KINDS:
         raise HTTPException(400, f"kind must be one of: {', '.join(LIST_KINDS)}")
-    try:
-        repo = repository_name(repository)
-    except AnalysisError as exc:
-        raise HTTPException(400, str(exc)) from exc
-
+    repo = parse_repository(repository)
     key = ("list", repo.lower(), kind, page)
-    cached = cache_get(key)
+    cached = _cache.get(key)
     if cached:
         return cached
-    check_rate_limit(client_ip(request), "list", LIST_RATE_LIMIT)
+    check_rate_limit(request, "list", LIST_RATE_LIMIT)
     try:
         result = list_page(repo, kind, page)
     except AnalysisError as exc:
         raise HTTPException(502, str(exc)) from exc
-    cache_put(key, result)
+    _cache.put(key, result)
     return result
 
 
@@ -230,7 +214,7 @@ def callback_url(request: Request) -> str:
     return f"{base}/auth/callback"
 
 
-def safe_next(value: Optional[str]) -> str:
+def safe_next(value: str | None) -> str:
     """Only allow redirects back into this site."""
     parsed = urlparse(value or "/")
     if parsed.scheme or parsed.netloc or not (value or "/").startswith("/") or (value or "").startswith("//"):
@@ -238,19 +222,12 @@ def safe_next(value: Optional[str]) -> str:
     return value or "/"
 
 
-def current_session(request: Request) -> Optional[dict]:
+def current_session(request: Request) -> dict | None:
     sid = request.cookies.get(SESSION_COOKIE)
-    if not sid:
-        return None
-    with _lock:
-        session = _sessions.get(sid)
-        if session and session["expires"] < time.time():
-            _sessions.pop(sid, None)
-            session = None
-    return session
+    return _sessions.get(sid) if sid else None
 
 
-def signed_in_as(request: Request) -> Optional[str]:
+def signed_in_as(request: Request) -> str | None:
     """Credit this request's AI usage to the signed-in user, if any."""
     session = current_session(request)
     login = (session or {}).get("user", {}).get("login")
@@ -269,19 +246,14 @@ def auth_login(request: Request, next: str = "/"):
     if not github_pr.oauth_configured():
         raise HTTPException(503, "GitHub sign-in is not set up on this server.")
     state = secrets.token_urlsafe(24)
-    with _lock:
-        now = time.time()
-        for key in [k for k, (_, exp) in _oauth_states.items() if exp < now]:
-            _oauth_states.pop(key, None)
-        _oauth_states[state] = (safe_next(next), now + 600)
+    _oauth_states.put(state, safe_next(next))
     return RedirectResponse(github_pr.authorize_url(state, callback_url(request)), status_code=302)
 
 
 @app.get("/auth/callback", include_in_schema=False)
 def auth_callback(request: Request, code: str = "", state: str = ""):
-    with _lock:
-        saved = _oauth_states.pop(state, None)
-    if not saved or saved[1] < time.time() or not code:
+    next_path = _oauth_states.pop(state) if state else None
+    if not next_path or not code:
         return RedirectResponse("/?signin=failed", status_code=302)
     try:
         token = github_pr.exchange_code(code, callback_url(request))
@@ -290,9 +262,8 @@ def auth_callback(request: Request, code: str = "", state: str = ""):
         return RedirectResponse("/?signin=failed", status_code=302)
 
     sid = secrets.token_urlsafe(32)
-    with _lock:
-        _sessions[sid] = {"token": token, "user": user, "expires": time.time() + SESSION_SECONDS}
-    response = RedirectResponse(saved[0], status_code=302)
+    _sessions.put(sid, {"token": token, "user": user})
+    response = RedirectResponse(next_path, status_code=302)
     response.set_cookie(SESSION_COOKIE, sid, max_age=SESSION_SECONDS, httponly=True,
                         secure=is_https(request), samesite="lax", path="/")
     return response
@@ -301,9 +272,7 @@ def auth_callback(request: Request, code: str = "", state: str = ""):
 @app.post("/auth/logout", include_in_schema=False)
 def auth_logout(request: Request):
     require_same_site(request)
-    sid = request.cookies.get(SESSION_COOKIE)
-    with _lock:
-        _sessions.pop(sid or "", None)
+    _sessions.pop(request.cookies.get(SESSION_COOKIE, ""))
     response = HTMLResponse("", status_code=204)
     response.delete_cookie(SESSION_COOKIE, path="/")
     return response
@@ -326,50 +295,43 @@ def ai_usage(request: Request):
     if not session:
         raise HTTPException(401, "Sign in with GitHub to see AI usage.")
     login = session["user"].get("login")
-    return usage.snapshot(analyser.all_ai_providers(), login, paused=analyser._paused_wait)
+    return usage.snapshot(ai.all_ai_providers(), login, paused=ai.paused_wait)
 
 
 # ---------- AI fixes and pull requests ----------
 
-def store_proposal(proposal: dict) -> None:
-    with _lock:
-        now = time.time()
-        for key in [k for k, v in _proposals.items() if now - v["created"] > PROPOSAL_SECONDS]:
-            _proposals.pop(key, None)
-        _proposals[proposal["id"]] = proposal
-
-
 def get_proposal(proposal_id: str) -> dict:
-    with _lock:
-        proposal = _proposals.get(proposal_id)
-    if not proposal or time.time() - proposal["created"] > PROPOSAL_SECONDS:
+    proposal = _proposals.get(proposal_id)
+    if not proposal:
         raise HTTPException(404, "These fixes have expired or the server restarted. Generate them again.")
     return proposal
+
+
+def chosen_changes(proposal: dict, finding_ids: list, nothing: str) -> tuple[dict, list, list]:
+    changes, applied, skipped = fixer.build_changes(proposal, finding_ids)
+    if not changes:
+        reasons = "; ".join(reason for _, reason in skipped) or "Select at least one fix that can be applied."
+        raise HTTPException(400, f"{nothing} {reasons}")
+    return changes, applied, skipped
 
 
 @app.post("/api/fixes")
 def create_fixes(body: FixRequest, request: Request):
     """Review the main source files with AI and propose fixes. Nothing is written to GitHub."""
-    try:
-        repo = repository_name(body.repository)
-    except AnalysisError as exc:
-        raise HTTPException(400, str(exc)) from exc
-    if not analyser.ai_providers():
+    repo = parse_repository(body.repository)
+    if not ai.all_ai_providers():
         raise HTTPException(503, "AI fixes need GROQ_API_KEY on the server.")
+    pick_model(body.model)
+    check_rate_limit(request, "fixes", FIX_RATE_LIMIT)
+    signed_in_as(request)
     try:
-        analyser.choose_model(body.model)
-    except AnalysisError as exc:
-        raise HTTPException(400, str(exc)) from exc
-    check_rate_limit(client_ip(request), "fixes", FIX_RATE_LIMIT)
-    try:
-        signed_in_as(request)
         proposal = fixer.generate_fixes(repo)
-    except analyser.AIRateLimited as exc:
+    except AIRateLimited as exc:
         raise HTTPException(429, {"message": str(exc), "wait": exc.wait},
                             headers={"Retry-After": str(exc.wait["seconds"])}) from exc
     except AnalysisError as exc:
         raise HTTPException(502, str(exc)) from exc
-    store_proposal(proposal)
+    _proposals.put(proposal["id"], proposal)
     return fixer.public_view(proposal)
 
 
@@ -379,17 +341,14 @@ def read_fixes(proposal_id: str):
 
 
 class PatchRequest(BaseModel):
-    finding_ids: List[str] = Field(..., min_length=1, max_length=fixer.MAX_FINDINGS)
+    finding_ids: list[str] = Field(..., min_length=1, max_length=fixer.MAX_FINDINGS)
 
 
 @app.post("/api/fixes/{proposal_id}/patch")
 def download_patch(proposal_id: str, body: PatchRequest):
     """The chosen fixes as a .patch file. Needs no sign-in: nothing is written to GitHub."""
     proposal = get_proposal(proposal_id)
-    changes, _, skipped = fixer.build_changes(proposal, body.finding_ids)
-    if not changes:
-        reasons = "; ".join(reason for _, reason in skipped) or "Select at least one fix that can be applied."
-        raise HTTPException(400, f"Nothing to download. {reasons}")
+    changes, _, _ = chosen_changes(proposal, body.finding_ids, "Nothing to download.")
     name = proposal["repository"].replace("/", "__") + "-fixes.patch"
     return PlainTextResponse(fixer.make_patch(proposal, changes), media_type="text/x-diff",
                              headers={"Content-Disposition": f'attachment; filename="{name}"'})
@@ -406,19 +365,14 @@ def create_pull_request(proposal_id: str, body: PullRequestRequest, request: Req
     if proposal.get("pull_requests_enabled") is False:   # known before forking anything
         raise HTTPException(409, f"{proposal['repository']} doesn't accept pull requests on GitHub: its "
                                  "maintainers turned them off. Download the fixes as a patch instead.")
-    check_rate_limit(client_ip(request), "pr", PR_RATE_LIMIT)
-
-    changes, applied, skipped = fixer.build_changes(proposal, body.finding_ids)
-    if not changes:
-        reasons = "; ".join(reason for _, reason in skipped) or "Select at least one fix that can be applied."
-        raise HTTPException(400, f"Nothing to commit. {reasons}")
+    check_rate_limit(request, "pr", PR_RATE_LIMIT)
+    changes, applied, skipped = chosen_changes(proposal, body.finding_ids, "Nothing to commit.")
     message, title, pr_body = fixer.pull_request_text(proposal, applied, body.title or "")
     try:
         result = github_pr.open_pull_request(session["token"], proposal, changes, message, title, pr_body)
     except AnalysisError as exc:
-        if getattr(exc, "status", None) == 401:
-            with _lock:
-                _sessions.pop(request.cookies.get(SESSION_COOKIE, ""), None)
+        if getattr(exc, "status", None) == 401:   # the GitHub token was revoked: sign out here too
+            _sessions.pop(request.cookies.get(SESSION_COOKIE, ""))
         raise HTTPException(502, str(exc)) from exc
     return {
         **result,

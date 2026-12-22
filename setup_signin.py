@@ -26,7 +26,7 @@ def set_values(text: str, values: dict) -> str:
         line = f"{key}={value}"
         pattern = re.compile(rf"^{re.escape(key)}=.*$", re.M)
         if pattern.search(text):
-            text = pattern.sub(lambda _: line, text)
+            text = pattern.sub(lambda _, line=line: line, text)   # a function, so "\\" in values stays as is
         else:
             text = text.rstrip("\n") + f"\n{line}\n"
     return text

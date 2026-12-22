@@ -15,7 +15,8 @@ import { isValidRepo, normaliseRepo } from "../lib/format.js";
 export default function AnalyserPage({ active }) {
   const { config } = useApp();
   const toast = useToast();
-  const [input, setInput] = useState("");
+  // A share link (?repo=owner/name) fills the box straight away.
+  const [input, setInput] = useState(() => new URLSearchParams(location.search).get("repo") || "");
   const [inputError, setInputError] = useState("");
   const [useAi, setUseAi] = useState(true);
   const [samples, setSamples] = useState(true);
@@ -66,7 +67,7 @@ export default function AnalyserPage({ active }) {
     } finally {
       if (controller.current === abort) controller.current = null;
     }
-  }, [useAi, aiAvailable, samples, model, addRecent, toast, result]);  // eslint-disable-line react-hooks/exhaustive-deps
+  }, [useAi, aiAvailable, samples, model, addRecent, toast, result]);
 
   const pick = (repo) => { setInput(repo); analyse(repo); };
   const rerunWithAi = () => {
@@ -84,7 +85,7 @@ export default function AnalyserPage({ active }) {
     const params = new URLSearchParams(location.search);
     if (params.get("signin") === "failed") toast("GitHub sign-in didn't complete. Try again.");
     const preset = params.get("repo");
-    if (preset) { setInput(preset); analyse(preset); }
+    if (preset) analyse(preset);   // eslint-disable-line react-hooks/set-state-in-effect -- run a shared link once
   }, [config.loaded]);  // eslint-disable-line react-hooks/exhaustive-deps
 
   // Coming back from Settings: put the report's repository back in the address bar.

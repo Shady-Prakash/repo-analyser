@@ -17,7 +17,7 @@ function statusOf(model) {
 /** Pick which AI model writes the review and the fixes. "Auto" uses the fallback chain. */
 export default memo(function ModelPicker({ value, onChange, disabled }) {
   const { config, refreshConfig } = useApp();
-  const models = config.models || [];
+  const models = useMemo(() => config.models || [], [config.models]);
 
   const options = useMemo(() => {
     const allBusy = models.length > 0 && models.every((m) => statusOf(m).tone === "warn");

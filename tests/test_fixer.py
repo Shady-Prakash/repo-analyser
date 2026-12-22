@@ -6,7 +6,7 @@ import pytest
 import fixer
 import scanner
 import github_pr
-from analyser import AnalysisError
+from errors import AnalysisError
 
 SOURCE = "def div(a, b):\n    return a / b\n\n\ndef read(path):\n    return open(path).read()\n"
 
@@ -168,7 +168,7 @@ def test_double_check_marks_findings(monkeypatch):
         {"id": "F2", "verdict": "doubtful", "note": "Encoding may differ."},
         {"id": "F3", "verdict": "wrong", "note": "Renaming breaks callers."}]}
     provider = type("P", (), {"label": "checker-model"})()
-    monkeypatch.setattr(fixer.analyser, "ai_chat", lambda *a, **k: (json.dumps(reply), provider))
+    monkeypatch.setattr(fixer.ai, "ai_chat", lambda *a, **k: (json.dumps(reply), provider))
     assert fixer.double_check(proposal["findings"]) == "checker-model"
     f1, f2, f3 = proposal["findings"]
     assert f1["check"] == "confirmed" and f1["behaviour_change"] is True
@@ -184,9 +184,9 @@ def test_double_check_failure_leaves_fixes_unchecked(monkeypatch):
          "edits": [{"search": "return a / b", "replace": "return a / b if b else 0"}]}]})
 
     def limited(*a, **k):
-        raise fixer.analyser.AIRateLimited("busy", {"seconds": 5, "scope": "minute"})
+        raise fixer.ai.AIRateLimited("busy", {"seconds": 5, "scope": "minute"})
 
-    monkeypatch.setattr(fixer.analyser, "ai_chat", limited)
+    monkeypatch.setattr(fixer.ai, "ai_chat", limited)
     assert fixer.double_check(proposal["findings"]) is None
     assert proposal["findings"][0]["check"] == "unchecked" and proposal["findings"][0]["status"] == "ready"
 
@@ -207,7 +207,7 @@ def test_generate_fixes_end_to_end(monkeypatch):
             "util.py": {"size": 20, "sha": "s2", "mode": "100644"},
             "lib/helpers.py": {"size": 30, "sha": "s3", "mode": "100644"}}
     blobs = {"s1": risky, "s2": "def f():\n    return 1\n", "s3": "def g():\n    return 2\n"}
-    monkeypatch.setattr(fixer.analyser, "fetch_repository_info",
+    monkeypatch.setattr(fixer.github_api, "fetch_repository_info",
                         lambda repo: {"repository": "o/r", "branch": "main"})
 
     def github_get(path):
@@ -216,9 +216,9 @@ def test_generate_fixes_end_to_end(monkeypatch):
         sha = path.rsplit("/", 1)[1]
         return {"content": base64.b64encode(blobs[sha].encode()).decode()}
 
-    monkeypatch.setattr(fixer.analyser, "github_get", github_get)
-    monkeypatch.setattr(fixer.analyser, "inspect_tree", lambda repo, sha: ({}, tree))
-    monkeypatch.setattr(fixer.analyser, "ai_providers", lambda: [object()])
+    monkeypatch.setattr(fixer.github_api, "github_get", github_get)
+    monkeypatch.setattr(fixer.github_api, "inspect_tree", lambda repo, sha: ({}, tree))
+    monkeypatch.setattr(fixer.ai, "ai_providers", lambda: [object()])
     sent_payloads = []
     provider = type("P", (), {"label": "test-model"})()
 
@@ -231,7 +231,7 @@ def test_generate_fixes_end_to_end(monkeypatch):
             {"file": "app.py", "line": 4, "severity": "high", "category": "security", "title": "Shell injection",
              "edits": [{"search": "    os.system(cmd)", "replace": "    subprocess.run(cmd.split(), check=True)"}]}]}), provider
 
-    monkeypatch.setattr(fixer.analyser, "ai_chat", ai_chat)
+    monkeypatch.setattr(fixer.ai, "ai_chat", ai_chat)
     proposal = fixer.generate_fixes("o/r")
     first = sent_payloads[0]
     assert list(first["files"])[0] == "app.py"           # the flagged file comes first

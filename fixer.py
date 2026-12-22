@@ -16,11 +16,12 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import PurePosixPath
 from urllib.parse import quote
 
-import analyser
+import ai
+import github_api
 import config
 import scanner
 import syntax_check
-from analyser import AnalysisError
+from errors import AnalysisError
 
 # Sized for Groq's free plan, which allows about 8,000 tokens per minute for a request
 # (code sent + room for the answer). Raise these on a paid plan.
@@ -96,9 +97,9 @@ class EditError(ValueError):
 # ---------- choosing and reading files ----------
 
 def _reviewable(path: str, item: dict, max_bytes: int) -> bool:
-    return (PurePosixPath(path).suffix in analyser.SOURCE_EXTENSIONS
-            and not analyser.SKIP_DIRS.search(path)
-            and not analyser.TEST_PATTERN.search(path)
+    return (PurePosixPath(path).suffix in github_api.SOURCE_EXTENSIONS
+            and not github_api.SKIP_DIRS.search(path)
+            and not github_api.TEST_PATTERN.search(path)
             and ".min." not in path
             and 0 < item.get("size", 0) <= max_bytes)
 
@@ -106,7 +107,7 @@ def _reviewable(path: str, item: dict, max_bytes: int) -> bool:
 def path_score(path: str, size: int) -> float:
     """How promising a file looks from its name alone."""
     name = PurePosixPath(path)
-    score = 4.0 if name.stem.lower() in analyser.ENTRY_STEMS else 0.0
+    score = 4.0 if name.stem.lower() in github_api.ENTRY_STEMS else 0.0
     score += 3.0 * min(2, len(RISKY_PATH.findall(path)))
     score += min(size / 3000, 3.0)        # some code, but not just the biggest files
     score -= 0.3 * path.count("/")        # shallow files tend to matter more
@@ -129,7 +130,7 @@ def read_text_files(repo: str, files: dict, paths: list[str]) -> dict:
     """Read files in parallel. Binary or unreadable files are left out."""
     def read(path):
         try:
-            blob = analyser.github_get(f"{repo}/git/blobs/{files[path]['sha']}")
+            blob = github_api.github_get(f"{repo}/git/blobs/{files[path]['sha']}")
             return path, base64.b64decode(blob["content"]).decode("utf-8")
         except (AnalysisError, KeyError, ValueError, UnicodeDecodeError):
             return path, None
@@ -232,10 +233,10 @@ def parse_model_json(text: str) -> dict:
         text = fenced.group(1)
     try:
         data = json.loads(text)
-    except ValueError:
+    except ValueError as exc:
         start, end = text.find("{"), text.rfind("}")
         if start == -1 or end <= start:
-            raise AnalysisError("The AI did not return a readable answer. Try again.")
+            raise AnalysisError("The AI did not return a readable answer. Try again.") from exc
         try:
             data = json.loads(text[start:end + 1])
         except ValueError as exc:
@@ -246,7 +247,7 @@ def parse_model_json(text: str) -> dict:
 
 
 def _clean(value, limit: int) -> str:
-    return analyser.CONTROL_CHARS.sub("", str(value or "")).strip()[:limit]
+    return github_api.CONTROL_CHARS.sub("", str(value or "")).strip()[:limit]
 
 
 def normalise_findings(data: dict, contents: dict) -> list[dict]:
@@ -311,9 +312,9 @@ def normalise_findings(data: dict, contents: dict) -> list[dict]:
     return findings
 
 
-def ask_model(repo: str, sent: dict, partial=(), hints=(), others=()) -> tuple[dict, "analyser.Provider"]:
+def ask_model(repo: str, sent: dict, partial=(), hints=(), others=()) -> tuple[dict, ai.Provider]:
     """Ask the AI chain for findings. Returns (parsed answer, the provider that answered)."""
-    if not analyser.ai_providers():
+    if not ai.ai_providers():
         raise AnalysisError("AI fixes need GROQ_API_KEY on the server.")
     payload = {"repository": repo, "files": sent}
     if partial:
@@ -323,7 +324,7 @@ def ask_model(repo: str, sent: dict, partial=(), hints=(), others=()) -> tuple[d
                                      "code": h["code"][:120]} for h in hints]
     if others:
         payload["other_files"] = list(others)
-    text, provider = analyser.ai_chat(
+    text, provider = ai.ai_chat(
         [{"role": "system", "content": FIX_PROMPT},
          {"role": "user", "content": json.dumps(payload)}],
         temperature=0.1, max_tokens=MAX_OUTPUT_TOKENS, json_mode=True)
@@ -348,7 +349,7 @@ def double_check(findings: list[dict]) -> str | None:
                       "detail": f["detail"][:400], "diff": diff})
         used += len(diff)
     try:
-        text, provider = analyser.ai_chat(
+        text, provider = ai.ai_chat(
             [{"role": "system", "content": CHECK_PROMPT},
              {"role": "user", "content": json.dumps({"fixes": items})}],
             temperature=0, max_tokens=CHECK_OUTPUT_TOKENS, json_mode=True)
@@ -391,15 +392,15 @@ def unconfirmed_hits(all_hits: dict, findings: list[dict], limit: int = 10) -> l
 
 def generate_fixes(repository: str) -> dict:
     """Review a repository's main source files and propose fixes. Nothing is written."""
-    repo = analyser.repository_name(repository)
-    info = analyser.fetch_repository_info(repo)
+    repo = github_api.repository_name(repository)
+    info = github_api.fetch_repository_info(repo)
     branch = info["branch"]
-    ref = analyser.github_get(f"{repo}/git/ref/heads/{quote(branch, safe='')}")
+    ref = github_api.github_get(f"{repo}/git/ref/heads/{quote(branch, safe='')}")
     base_sha = (ref.get("object") or {}).get("sha") if isinstance(ref, dict) else None
     if not base_sha:
         raise AnalysisError("Could not find the default branch's latest commit.")
 
-    _, files = analyser.inspect_tree(repo, base_sha)
+    _, files = github_api.inspect_tree(repo, base_sha)
     scan_paths = select_source_files(files)
     if not scan_paths:
         raise AnalysisError("No reviewable source files were found in a supported language.")
@@ -416,7 +417,7 @@ def generate_fixes(repository: str) -> dict:
                         key=lambda h: -scanner.SEVERITY_WEIGHT[h["severity"]])[:MAX_HINTS]
     data, provider = ask_model(repo, sent, partial, sent_hints, repo_map(files, set(sent)))
     contents = {path: texts[path] for path in sent}   # whole files: edits apply to these
-    chain = analyser.ai_providers()
+    chain = ai.ai_providers()
     findings = normalise_findings(data, contents)
     checked_by = double_check(findings)
     return {
@@ -546,8 +547,8 @@ def pull_request_text(proposal: dict, applied: list, title: str = "") -> tuple[s
         "",
         "Checks done before opening this pull request:",
         "- every changed file still parses (syntax check), where the language is supported;",
-        ("- a second AI pass reviewed each change" + (f" ({proposal['checked_by']})" if proposal.get("checked_by") else "")
-         if proposal.get("checked_by") else "- the second AI review pass could not run this time;"),
+        (f"- a second AI pass reviewed each change ({proposal['checked_by']});" if proposal.get("checked_by")
+         else "- the second AI review pass could not run this time;"),
         "",
         "The changes were **not run or tested**. Please review them and run the tests before merging.",
     ])

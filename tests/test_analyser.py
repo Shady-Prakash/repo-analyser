@@ -1,6 +1,8 @@
 import pytest
 
+import ai
 import analyser
+import github_api
 from analyser import AnalysisError, repository_name
 
 
@@ -39,7 +41,7 @@ def test_inspect_tree_counts(monkeypatch):
             {"path": "src", "type": "tree", "sha": "7"},
         ],
     }
-    monkeypatch.setattr(analyser, "github_get", lambda path: tree)
+    monkeypatch.setattr(github_api, "github_get", lambda path: tree)
     facts, files = analyser.inspect_tree("o/r", "main")
     assert facts["files_seen"] == 6
     assert "link" not in files
@@ -96,7 +98,7 @@ def test_issues_page_uses_search_totals(monkeypatch):
              "html_url": "https://github.com/o/r/issues/1"},
         ]}, ""
 
-    monkeypatch.setattr(analyser, "github_request", fake_request)
+    monkeypatch.setattr(github_api, "github_request", fake_request)
     page = analyser.list_page("o/r", "issues", 2)
     assert calls[0].startswith("search/issues?q=repo%3Ao%2Fr%20is%3Aissue%20is%3Aopen")
     assert "page=2" in calls[0]
@@ -112,7 +114,7 @@ def test_issues_fall_back_when_search_fails(monkeypatch):
         return [{"number": 5, "title": "Real issue"}, {"number": 6, "title": "A PR", "pull_request": {}}], \
             '<https://api.github.com/x?page=2>; rel="next", <https://api.github.com/x?page=4>; rel="last"'
 
-    monkeypatch.setattr(analyser, "github_request", fake_request)
+    monkeypatch.setattr(github_api, "github_request", fake_request)
     page = analyser.list_page("o/r", "issues", 1)
     assert [i["number"] for i in page["items"]] == [5]
     assert page["total"] is None and page["total_pages"] == 4 and page["has_next"] is True
@@ -122,7 +124,7 @@ def test_pull_request_page_reads_link_header(monkeypatch):
     pr = {"number": 2, "title": "Fix", "user": {"login": "bo"}, "draft": True,
           "base": {"ref": "main"}, "head": {"label": "bo:fix"},
           "html_url": "https://github.com/o/r/pull/2"}
-    monkeypatch.setattr(analyser, "github_request", lambda path: (
+    monkeypatch.setattr(github_api, "github_request", lambda path: (
         [pr], '<https://api.github.com/x?per_page=10&page=2>; rel="prev", '
               '<https://api.github.com/x?per_page=10&page=1>; rel="first"'))
     page = analyser.list_page("o/r", "pull_requests", 3)
@@ -143,7 +145,7 @@ def test_workflows_page_attaches_latest_run(monkeypatch):
             {"workflow_id": 1, "status": "completed", "conclusion": "success", "html_url": "old"},
         ]}, ""
 
-    monkeypatch.setattr(analyser, "github_request", fake_request)
+    monkeypatch.setattr(github_api, "github_request", fake_request)
     page = analyser.list_page("o/r", "workflows", 1)
     assert page["total"] == 12 and page["total_pages"] == 2 and page["has_next"] is True
     assert page["items"][0]["latest_run"]["conclusion"] == "failure"
@@ -151,7 +153,7 @@ def test_workflows_page_attaches_latest_run(monkeypatch):
 
 
 def test_contributors_page(monkeypatch):
-    monkeypatch.setattr(analyser, "github_request", lambda path: ([
+    monkeypatch.setattr(github_api, "github_request", lambda path: ([
         {"login": "amy", "avatar_url": "https://avatars.githubusercontent.com/u/1?v=4",
          "html_url": "https://github.com/amy", "contributions": 40, "type": "User"},
         {"login": "dependabot[bot]", "contributions": 5, "type": "Bot"},
@@ -167,7 +169,7 @@ def test_fetch_lists_turns_failures_into_warnings(monkeypatch):
     def fail(path):
         raise AnalysisError("GitHub HTTP 403. Rate limit.")
 
-    monkeypatch.setattr(analyser, "github_request", fail)
+    monkeypatch.setattr(github_api, "github_request", fail)
     lists, warnings = analyser.fetch_lists("o/r", 5)
     assert set(lists) == set(analyser.LIST_KINDS)
     assert all(not v["items"] for v in lists.values())
@@ -179,7 +181,7 @@ def test_fetch_lists_derives_pull_request_total(monkeypatch):
         total = {"issues": 7, "pull_requests": None, "workflows": 0, "contributors": None}[kind]
         return analyser._page_result(kind, [{}] * 3 if kind == "pull_requests" else [], 1, total=total)
 
-    monkeypatch.setattr(analyser, "list_page", fake_list_page)
+    monkeypatch.setattr(github_api, "list_page", fake_list_page)
     lists, _ = analyser.fetch_lists("o/r", 30)
     assert lists["pull_requests"]["total"] == 23
     assert lists["pull_requests"]["total_pages"] == 3
@@ -283,7 +285,7 @@ def test_falls_back_on_rate_limit(monkeypatch):
     fake = FakeAI({"openai/gpt-oss-120b": FakeStatusError(429, DAILY_LIMIT),
                    "openai/gpt-oss-20b": FakeStatusError(429, "per minute. Please try again in 30s."),
                    "gpt-oss:20b": "## Review from Ollama"})
-    monkeypatch.setattr(analyser, "_client", fake)
+    monkeypatch.setattr(ai, "_client", fake)
     text, ok, wait = analyser.analyze_with_ai_details({}, {})
     assert ok and text == "## Review from Ollama" and wait is None
     assert analyser.last_answer_model() == ("gpt-oss:20b via Ollama", True)
@@ -298,7 +300,7 @@ def test_all_rate_limited_gives_soonest_wait(monkeypatch):
     monkeypatch.setenv("GROQ_API_KEY", "gsk_test")
     fake = FakeAI({"openai/gpt-oss-120b": FakeStatusError(429, DAILY_LIMIT),
                    "openai/gpt-oss-20b": FakeStatusError(429, "per minute (TPM). Please try again in 30s.")})
-    monkeypatch.setattr(analyser, "_client", fake)
+    monkeypatch.setattr(ai, "_client", fake)
     text, ok, wait = analyser.analyze_with_ai_details({}, {})
     assert not ok and wait["seconds"] == 30 and wait["scope"] == "minute" and "org_" not in text
     assert analyser.current_ai_wait()["seconds"] <= 30
@@ -312,7 +314,7 @@ def test_primary_error_is_not_hidden_by_fallback(monkeypatch):
     monkeypatch.setenv("GROQ_API_KEY", "gsk_test")
     monkeypatch.setenv("GROQ_MODEL", "bad/model")
     fake = FakeAI({"bad/model": FakeStatusError(404, "model not found"), "openai/gpt-oss-20b": "fine"})
-    monkeypatch.setattr(analyser, "_client", fake)
+    monkeypatch.setattr(ai, "_client", fake)
     text, ok, _ = analyser.analyze_with_ai_details({}, {})
     assert not ok and "no model called 'bad/model'" in text and len(fake.calls) == 1
 
@@ -323,7 +325,7 @@ def test_broken_fallback_is_skipped(monkeypatch):
     fake = FakeAI({"openai/gpt-oss-120b": FakeStatusError(429, DAILY_LIMIT),
                    "openai/gpt-oss-20b": FakeStatusError(500, "server error"),
                    "gpt-oss:20b": FakeStatusError(None, "connection refused")})
-    monkeypatch.setattr(analyser, "_client", fake)
+    monkeypatch.setattr(ai, "_client", fake)
     text, ok, wait = analyser.analyze_with_ai_details({}, {})
     assert not ok and wait["scope"] == "day"  # Groq's wait wins over the broken fallbacks
 
@@ -332,7 +334,7 @@ def test_broken_fallback_is_skipped(monkeypatch):
 def test_picked_model_is_used_alone(monkeypatch):
     monkeypatch.setenv("GROQ_API_KEY", "gsk_test")
     fake = FakeAI({"openai/gpt-oss-120b": "from 120b", "openai/gpt-oss-20b": "from 20b"})
-    monkeypatch.setattr(analyser, "_client", fake)
+    monkeypatch.setattr(ai, "_client", fake)
     analyser.choose_model("Groq:openai/gpt-oss-20b")
     text, ok, _ = analyser.analyze_with_ai_details({}, {})
     assert ok and text == "from 20b" and [c[1] for c in fake.calls] == ["openai/gpt-oss-20b"]
@@ -343,7 +345,7 @@ def test_picked_model_is_used_alone(monkeypatch):
 def test_picked_model_waits_instead_of_falling_back(monkeypatch):
     monkeypatch.setenv("GROQ_API_KEY", "gsk_test")
     fake = FakeAI({"openai/gpt-oss-120b": FakeStatusError(429, DAILY_LIMIT), "openai/gpt-oss-20b": "fine"})
-    monkeypatch.setattr(analyser, "_client", fake)
+    monkeypatch.setattr(ai, "_client", fake)
     analyser.choose_model("Groq:openai/gpt-oss-120b")
     text, ok, wait = analyser.analyze_with_ai_details({}, {})
     assert not ok and wait["scope"] == "day" and len(fake.calls) == 1
@@ -364,7 +366,7 @@ JSON_CUT_OFF = ("Failed to generate JSON. Please adjust your prompt. json_valida
 def test_cut_off_json_is_retried_with_more_room_and_less_thinking(monkeypatch):
     monkeypatch.setenv("GROQ_API_KEY", "gsk_test")
     fake = FakeAI({"openai/gpt-oss-120b": [FakeStatusError(400, JSON_CUT_OFF), '{"ok": true}']})
-    monkeypatch.setattr(analyser, "_client", fake)
+    monkeypatch.setattr(ai, "_client", fake)
     text, provider = analyser.ai_chat([], temperature=0, max_tokens=3000, json_mode=True)
     assert text == '{"ok": true}' and provider.model == "openai/gpt-oss-120b"
     first, retry = fake.calls[0][2], fake.calls[1][2]
@@ -378,17 +380,17 @@ def test_still_cut_off_moves_to_the_backup(monkeypatch):
     fake = FakeAI({"openai/gpt-oss-120b": FakeStatusError(400, JSON_CUT_OFF),
                    "openai/gpt-oss-20b": [FakeStatusError(400, JSON_CUT_OFF), FakeStatusError(413, "too large")],
                    "gpt-oss:20b": [('{"half": ', "length"), '{"done": 1}']})   # Ollama cuts off quietly
-    monkeypatch.setattr(analyser, "_client", fake)
+    monkeypatch.setattr(ai, "_client", fake)
     text, provider = analyser.ai_chat([], temperature=0, max_tokens=3000, json_mode=True)
     assert text == '{"done": 1}' and provider.name == "Ollama"
-    assert analyser._paused_wait("Groq:openai/gpt-oss-20b") is None   # a too-large retry doesn't pause it
+    assert analyser.paused_wait("Groq:openai/gpt-oss-20b") is None   # a too-large retry doesn't pause it
 
 
 def test_cut_off_everywhere_explains_itself(monkeypatch):
     monkeypatch.setenv("GROQ_API_KEY", "gsk_test")
     fake = FakeAI({"openai/gpt-oss-120b": FakeStatusError(400, JSON_CUT_OFF),
                    "openai/gpt-oss-20b": FakeStatusError(400, JSON_CUT_OFF)})
-    monkeypatch.setattr(analyser, "_client", fake)
+    monkeypatch.setattr(ai, "_client", fake)
     with pytest.raises(analyser.AICutOff) as caught:
         analyser.ai_chat([], temperature=0, max_tokens=3000, json_mode=True)
     message = str(caught.value)
@@ -402,7 +404,7 @@ def test_cut_off_everywhere_explains_itself(monkeypatch):
 def test_plain_text_answers_are_not_retried(monkeypatch):
     monkeypatch.setenv("GROQ_API_KEY", "gsk_test")
     fake = FakeAI({"openai/gpt-oss-120b": ("a long review that stopped", "length")})
-    monkeypatch.setattr(analyser, "_client", fake)
+    monkeypatch.setattr(ai, "_client", fake)
     assert analyser.ai_chat([], temperature=0, max_tokens=10)[0] == "a long review that stopped"
     assert len(fake.calls) == 1
 
@@ -414,7 +416,7 @@ def test_turned_off_lists_are_not_requested(monkeypatch):
         asked.append(kind)
         return analyser._page_result(kind, [], 1, total=0)
 
-    monkeypatch.setattr(analyser, "list_page", fake_list)
+    monkeypatch.setattr(github_api, "list_page", fake_list)
     lists, warnings = analyser.fetch_lists("o/r", 0, turned_off=["pull_requests"])
     assert "pull_requests" not in asked and not warnings
     assert "turned off" in lists["pull_requests"]["turned_off"]

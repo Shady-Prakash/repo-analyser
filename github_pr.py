@@ -13,7 +13,8 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 import config
-from analyser import AnalysisError, github_request
+from errors import AnalysisError
+from github_api import github_request
 
 # public_repo: create forks, branches, commits and pull requests on public repositories.
 OAUTH_SCOPE = "public_repo"
@@ -113,9 +114,9 @@ def _wait_for_fork(full_name: str, token: str) -> None:
         try:
             github_request(f"repos/{full_name}/commits?per_page=1", token=token)
             return
-        except AnalysisError:
+        except AnalysisError as exc:
             if time.monotonic() > deadline:
-                raise AnalysisError("GitHub is still creating your fork. Wait a minute and try again.")
+                raise AnalysisError("GitHub is still creating your fork. Wait a minute and try again.") from exc
             time.sleep(2)
 
 

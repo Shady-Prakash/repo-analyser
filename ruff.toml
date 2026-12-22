@@ -1,0 +1,13 @@
+# Lint settings for `ruff check .` (run in CI).
+target-version = "py39"
+line-length = 150
+extend-exclude = ["frontend", "static"]
+
+[lint]
+select = ["E", "F", "W", "B", "UP", "SIM"]
+# Kept on purpose: pydantic models on Python 3.9 need typing.Optional/List, and a few
+# try/except-pass blocks read more plainly than contextlib.suppress.
+ignore = ["UP006", "UP035", "UP045", "SIM105", "SIM108"]
+
+[lint.per-file-ignores]
+"tests/*" = ["E401", "E402"]

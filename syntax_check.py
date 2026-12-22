@@ -8,7 +8,7 @@ behind the newest syntax), the answer is "unknown" rather than a guess.
 from __future__ import annotations
 
 import ast
-from functools import lru_cache
+from functools import cache
 from pathlib import PurePosixPath
 
 LANGUAGES = {
@@ -24,7 +24,7 @@ LANGUAGES = {
 OK, BROKEN, UNKNOWN = "ok", "broken", "unknown"
 
 
-@lru_cache(maxsize=None)
+@cache
 def _parser(language: str):
     try:
         from tree_sitter_language_pack import get_parser

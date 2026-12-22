@@ -53,11 +53,11 @@ export default function FixPane({ repo, model, onCount, onShowTab }) {
   }, [onCount]);
 
   // Keep the selection across the GitHub sign-in round trip.
-  const latest = useRef();
-  latest.current = { proposal, selected, prTitle };
+  const latest = useRef(null);
+  useEffect(() => { latest.current = { proposal, selected, prTitle }; });
   useEffect(() => {
     registerPendingFix(() => {
-      const { proposal: p, selected: s, prTitle: t } = latest.current;
+      const { proposal: p, selected: s, prTitle: t } = latest.current || {};
       return p ? { id: p.id, repo: p.repository, selected: [...s], title: t } : null;
     });
     return () => registerPendingFix(null);
@@ -102,7 +102,7 @@ export default function FixPane({ repo, model, onCount, onShowTab }) {
     return next;
   }), []);
 
-  const findings = proposal?.findings || [];
+  const findings = useMemo(() => proposal?.findings || [], [proposal]);
   const ready = useMemo(() => findings.filter((f) => f.status === "ready"), [findings]);
   const chosen = useMemo(() => findings.filter((f) => selected.has(f.id)), [findings, selected]);
   const defaultTitle = useMemo(() => {

@@ -9,19 +9,20 @@ import { HourglassIcon } from "./Icons.jsx";
 export default function WaitCard({ wait, what, onRetry, picked = false }) {
   const toast = useToast();
   const [readyAt] = useState(() => Date.now() + wait.seconds * 1000);
-  const [ready, setReady] = useState(false);
-  const now = useNow(1000, !ready);
   const button = useRef(null);
+  const announced = useRef(false);
+  const now = useNow(1000);
   const left = readyAt - now;
+  const ready = left <= 0;
   const total = Math.max(1000, (wait.seconds || 60) * 1000);
   const daily = wait.scope === "day";
 
   useEffect(() => {
-    if (ready || left > 0) return;
-    setReady(true);
+    if (!ready || announced.current) return;
+    announced.current = true;
     toast(`${what} is ready again`);
     if (button.current?.offsetParent) button.current.focus({ preventScroll: true });
-  }, [left, ready, what, toast]);
+  }, [ready, what, toast]);
 
   return (
     <div className={`wait-card${ready ? " ready" : ""}`} role="status">

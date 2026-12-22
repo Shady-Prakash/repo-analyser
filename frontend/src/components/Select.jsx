@@ -41,7 +41,7 @@ export default function Select({ label, options, value, onChange, disabled = fal
     };
     document.addEventListener("pointerdown", onOutside);
     return () => document.removeEventListener("pointerdown", onOutside);
-  }, [open]);  // eslint-disable-line react-hooks/exhaustive-deps
+  }, [open]);
 
   // Keep the highlighted option in view in long lists.
   useEffect(() => {

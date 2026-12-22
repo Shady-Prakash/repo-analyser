@@ -34,6 +34,8 @@ DEFAULTS = {
     "USAGE_DAILY_TOKEN_LIMITS": "openai/gpt-oss-120b=200000, openai/gpt-oss-20b=200000",
     "USAGE_FILE": ".data/usage.json",
     # Limits
+    # How many proxies in front of the app add to X-Forwarded-For (Render: 1). 0 trusts none.
+    "TRUSTED_PROXY_HOPS": "1",
     "RATE_LIMIT_PER_MINUTE": "5",
     "LIST_RATE_LIMIT_PER_MINUTE": "40",
     "FIX_RATE_LIMIT_PER_MINUTE": "3",

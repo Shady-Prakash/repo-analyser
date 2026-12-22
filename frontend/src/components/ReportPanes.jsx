@@ -1,4 +1,4 @@
-import { Fragment, memo, useMemo } from "react";
+import { Fragment, memo, useMemo, useState } from "react";
 import { useCopy } from "../context/ToastContext.jsx";
 import { relativeTime } from "../lib/format.js";
 import { downloadFile, reviewIssueUrl } from "../lib/files.js";
@@ -9,7 +9,8 @@ import WaitCard from "./WaitCard.jsx";
 const YEAR = 365 * 86400000;
 
 export const OverviewPane = memo(function OverviewPane({ facts: f }) {
-  const recentPush = f.last_push_utc && Date.now() - new Date(f.last_push_utc) < YEAR;
+  const [now] = useState(Date.now);   // read once: the report is a snapshot anyway
+  const recentPush = f.last_push_utc && now - new Date(f.last_push_utc) < YEAR;
   const checks = [
     [f.root_readmes?.length > 0, "README", f.root_readmes?.[0] || "No README at the root"],
     [f.possible_test_files > 0, "Tests", f.possible_test_files > 0
