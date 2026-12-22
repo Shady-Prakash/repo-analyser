@@ -86,7 +86,7 @@ Reply with JSON only: {"reviews": [{"id": "F1", "verdict": "confirmed",
 "behaviour_change": false, "note": "..."}]}"""
 MAX_CHECK_DIFF_CHARS = 1500
 MAX_CHECK_TOTAL_CHARS = 7000
-CHECK_OUTPUT_TOKENS = 1200
+CHECK_OUTPUT_TOKENS = 2000   # reasoning counts against this too
 
 
 class EditError(ValueError):

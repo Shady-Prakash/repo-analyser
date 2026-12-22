@@ -495,12 +495,29 @@ def _client(provider: Provider):
                   timeout=provider.timeout, max_retries=0)
 
 
-def _call(provider: Provider, messages: list, temperature: float, max_tokens: int, json_mode: bool) -> str:
+class AICutOff(AnalysisError):
+    """The model used up its output tokens before finishing a JSON answer."""
+
+
+# A cut-off JSON answer is retried once with this much more room and less thinking:
+# gpt-oss models count their reasoning against the same output budget as the answer.
+CUT_OFF_RETRY_FACTOR = 1.5
+
+
+def _is_cut_off(exc: Exception) -> bool:
+    if isinstance(exc, AICutOff):
+        return True
+    text = f"{getattr(exc, 'code', '') or ''} {getattr(exc, 'message', '') or exc}"
+    return "json_validate_failed" in text or "max completion tokens reached" in text
+
+
+def _call(provider: Provider, messages: list, temperature: float, max_tokens: int, json_mode: bool,
+          effort: str = "medium") -> str:
     options = {}
     if provider.name == "Groq":
         options["max_completion_tokens"] = max_tokens
         if provider.model.startswith("openai/gpt-oss"):
-            options["reasoning_effort"] = "medium"
+            options["reasoning_effort"] = effort
     else:
         options["max_tokens"] = max_tokens
     if json_mode:
@@ -514,7 +531,36 @@ def _call(provider: Provider, messages: list, temperature: float, max_tokens: in
         response, headers = completions.create(
             model=provider.model, messages=messages, temperature=temperature, **options), None
     usage.record(provider, getattr(response, "usage", None), headers)
-    return response.choices[0].message.content or ""
+    choice = response.choices[0]
+    # Ollama returns half-written JSON instead of an error: treat it the same way.
+    if json_mode and getattr(choice, "finish_reason", None) == "length":
+        raise AICutOff("The answer was cut off.")
+    return choice.message.content or ""
+
+
+def _call_with_retry(provider: Provider, messages: list, temperature: float, max_tokens: int,
+                     json_mode: bool) -> str:
+    """One call; a JSON answer that runs out of room gets one more try with more room."""
+    try:
+        return _call(provider, messages, temperature, max_tokens, json_mode)
+    except Exception as exc:  # the SDK raises many error types
+        if not (json_mode and _is_cut_off(exc)):
+            raise
+    try:
+        return _call(provider, messages, temperature, int(max_tokens * CUT_OFF_RETRY_FACTOR), json_mode, effort="low")
+    except Exception as exc:
+        # More room can go over Groq's per-minute token limit (HTTP 413): still a cut-off,
+        # not a reason to pause this model.
+        if getattr(exc, "status_code", None) == 413:
+            raise AICutOff("The answer was cut off.") from exc
+        raise
+
+
+def cut_off_message(max_tokens: int, picked: bool) -> str:
+    where = "Try again, or pick Auto so a backup model can take over." if picked else "Try again in a moment."
+    return ("The AI ran out of room before it finished its answer, even after a retry with more room "
+            f"({int(max_tokens * CUT_OFF_RETRY_FACTOR):,} tokens). This happens with large or complex code. "
+            f"{where} If it keeps happening, raise FIX_MAX_OUTPUT_TOKENS on the server.")
 
 
 _last_provider = threading.local()  # per request thread
@@ -530,14 +576,14 @@ def ai_chat(messages: list, *, temperature: float, max_tokens: int,
     chain = ai_providers()
     if not chain:
         raise AnalysisError("AI is off: set GROQ_API_KEY on the server.")
-    waits, fallback_error = [], None
+    waits, fallback_error, cut_off = [], None, False
     for index, provider in enumerate(chain):
         paused = _paused_wait(provider.id)
         if paused:
             waits.append(paused)
             continue
         try:
-            return _call(provider, messages, temperature, max_tokens, json_mode), provider
+            return _call_with_retry(provider, messages, temperature, max_tokens, json_mode), provider
         except Exception as exc:  # the SDK raises many error types
             wait = ai_wait_info(exc)
             if wait:
@@ -545,10 +591,15 @@ def ai_chat(messages: list, *, temperature: float, max_tokens: int,
                 note_ai_wait(provider.id, wait)
                 waits.append(wait)
                 continue
+            if _is_cut_off(exc):  # the answer was too long, not a setup problem: try the next model
+                cut_off = True
+                continue
             message = explain_ai_error(exc, provider.model, provider.key, provider.name)
             if index == 0:
                 raise AnalysisError(message) from exc  # a real problem with the main model
             fallback_error = fallback_error or message  # a broken fallback: try the next one
+    if cut_off:
+        raise AICutOff(cut_off_message(max_tokens, picked=chosen_model.get() is not None))
     if waits:
         soonest = min(waits, key=lambda w: w["seconds"])
         raise AIRateLimited(rate_limit_message(soonest), soonest)
@@ -650,7 +701,7 @@ def explain_ai_error(exc: Exception, model: str, key: str = "", provider: str = 
         advice = f"Could not reach {provider}. Check the server's internet connection and try again."
     if advice is None:
         advice = "Check the key, model name, quota and connection."
-    return f"AI review failed ({name}{f', HTTP {status}' if status else ''}). {advice}\n{provider} said: {detail}"
+    return f"The AI request failed ({name}{f', HTTP {status}' if status else ''}). {advice}\n{provider} said: {detail}"
 
 
 def check_ai() -> int:

@@ -249,10 +249,16 @@ class FakeAI:
             def create(self, **kwargs):
                 fake.calls.append((provider.name, kwargs["model"], kwargs))
                 answer = fake.answers[kwargs["model"]]
+                if isinstance(answer, list):   # replies in order, one per call
+                    answer = answer.pop(0)
                 if isinstance(answer, Exception):
                     raise answer
+                finish = "stop"
+                if isinstance(answer, tuple):  # (text, finish_reason)
+                    answer, finish = answer
                 message = type("M", (), {"content": answer})()
-                return type("R", (), {"choices": [type("C", (), {"message": message})()]})()
+                choice = type("C", (), {"message": message, "finish_reason": finish})()
+                return type("R", (), {"choices": [choice]})()
 
         return type("Client", (), {"chat": type("Chat", (), {"completions": Completions()})()})()
 
@@ -349,6 +355,56 @@ def test_unknown_model_is_refused(monkeypatch):
     monkeypatch.setenv("GROQ_API_KEY", "gsk_test")
     with pytest.raises(analyser.AnalysisError):
         analyser.choose_model("Groq:not-a-model")
+
+
+JSON_CUT_OFF = ("Failed to generate JSON. Please adjust your prompt. json_validate_failed: "
+                "max completion tokens reached before generating a valid document")
+
+
+def test_cut_off_json_is_retried_with_more_room_and_less_thinking(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test")
+    fake = FakeAI({"openai/gpt-oss-120b": [FakeStatusError(400, JSON_CUT_OFF), '{"ok": true}']})
+    monkeypatch.setattr(analyser, "_client", fake)
+    text, provider = analyser.ai_chat([], temperature=0, max_tokens=3000, json_mode=True)
+    assert text == '{"ok": true}' and provider.model == "openai/gpt-oss-120b"
+    first, retry = fake.calls[0][2], fake.calls[1][2]
+    assert (first["max_completion_tokens"], first["reasoning_effort"]) == (3000, "medium")
+    assert (retry["max_completion_tokens"], retry["reasoning_effort"]) == (4500, "low")
+
+
+def test_still_cut_off_moves_to_the_backup(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test")
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://localhost:11434")
+    fake = FakeAI({"openai/gpt-oss-120b": FakeStatusError(400, JSON_CUT_OFF),
+                   "openai/gpt-oss-20b": [FakeStatusError(400, JSON_CUT_OFF), FakeStatusError(413, "too large")],
+                   "gpt-oss:20b": [('{"half": ', "length"), '{"done": 1}']})   # Ollama cuts off quietly
+    monkeypatch.setattr(analyser, "_client", fake)
+    text, provider = analyser.ai_chat([], temperature=0, max_tokens=3000, json_mode=True)
+    assert text == '{"done": 1}' and provider.name == "Ollama"
+    assert analyser._paused_wait("Groq:openai/gpt-oss-20b") is None   # a too-large retry doesn't pause it
+
+
+def test_cut_off_everywhere_explains_itself(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test")
+    fake = FakeAI({"openai/gpt-oss-120b": FakeStatusError(400, JSON_CUT_OFF),
+                   "openai/gpt-oss-20b": FakeStatusError(400, JSON_CUT_OFF)})
+    monkeypatch.setattr(analyser, "_client", fake)
+    with pytest.raises(analyser.AICutOff) as caught:
+        analyser.ai_chat([], temperature=0, max_tokens=3000, json_mode=True)
+    message = str(caught.value)
+    assert "ran out of room" in message and "4,500 tokens" in message and "FIX_MAX_OUTPUT_TOKENS" in message
+    assert "Check the key" not in message and len(fake.calls) == 4
+    analyser.choose_model("Groq:openai/gpt-oss-120b")
+    with pytest.raises(analyser.AICutOff, match="pick Auto"):
+        analyser.ai_chat([], temperature=0, max_tokens=3000, json_mode=True)
+
+
+def test_plain_text_answers_are_not_retried(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test")
+    fake = FakeAI({"openai/gpt-oss-120b": ("a long review that stopped", "length")})
+    monkeypatch.setattr(analyser, "_client", fake)
+    assert analyser.ai_chat([], temperature=0, max_tokens=10)[0] == "a long review that stopped"
+    assert len(fake.calls) == 1
 
 # ---------- settings ----------
 
