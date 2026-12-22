@@ -194,6 +194,27 @@ def test_pull_request_opens_with_server_side_changes(signed_in, monkeypatch):
     assert seen == {"token": "tok", "changes": {"app.py": "x = 2\n"}, "title": "Fix it"}
 
 
+def test_pull_request_refused_when_turned_off(signed_in, monkeypatch):
+    import time as _time
+    app_module._proposals["abc"] = {**PROPOSAL, "created": _time.time(), "pull_requests_enabled": False}
+    monkeypatch.setattr(github_pr, "open_pull_request", lambda *a: pytest.fail("must not reach GitHub"))
+    response = signed_in.post("/api/fixes/abc/pull-request", json={"finding_ids": ["F1"]},
+                              headers={"X-Requested-With": "repo-analyser"})
+    assert response.status_code == 409 and "patch" in response.json()["detail"]
+    app_module._proposals.clear()
+
+
+def test_patch_download_needs_no_sign_in(client):
+    import time as _time
+    app_module._proposals["abc"] = {**PROPOSAL, "created": _time.time()}
+    response = client.post("/api/fixes/abc/patch", json={"finding_ids": ["F1"]})
+    assert response.status_code == 200 and response.headers["content-type"].startswith("text/x-diff")
+    assert 'filename="o__r-fixes.patch"' in response.headers["content-disposition"]
+    assert "+x = 2" in response.text
+    assert client.post("/api/fixes/abc/patch", json={"finding_ids": ["nope"]}).status_code == 400
+    app_module._proposals.clear()
+
+
 def test_me_and_login_redirect(client, monkeypatch):
     assert client.get("/api/me").json()["signed_in"] is False
     monkeypatch.delenv("GITHUB_CLIENT_ID", raising=False)

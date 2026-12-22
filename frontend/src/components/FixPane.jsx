@@ -4,7 +4,7 @@ import { useToast } from "../context/ToastContext.jsx";
 import { useElapsed, useSteps } from "../hooks/timers.js";
 import { api } from "../lib/api.js";
 import { plural, safeGitHub } from "../lib/format.js";
-import { fileLink } from "../lib/files.js";
+import { downloadFile, fileLink } from "../lib/files.js";
 import { PENDING_FIX_KEY, readJson, remove } from "../lib/storage.js";
 import { ExternalLink, FallbackBadge, Severity, Steps } from "./common.jsx";
 import { GitHubIcon } from "./Icons.jsx";
@@ -112,6 +112,28 @@ export default function FixPane({ repo, model, onCount, onShowTab }) {
     return parts.length ? `Fix ${parts.join(", ")}` : "Code fixes";
   }, [chosen]);
 
+  const [patchBusy, setPatchBusy] = useState(false);
+  const downloadPatch = async () => {
+    if (!proposal || selected.size === 0 || patchBusy) return;
+    setPatchBusy(true);
+    try {
+      const response = await fetch(`/api/fixes/${encodeURIComponent(proposal.id)}/patch`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ finding_ids: [...selected] }),
+      });
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(typeof data.detail === "string" ? data.detail : "Couldn't build the patch.");
+      }
+      downloadFile(`${proposal.repository.replace("/", "__")}-fixes.patch`, await response.text(), "text/x-diff");
+      toast("Patch downloaded");
+    } catch (err) {
+      toast(err.message || "Couldn't build the patch.");
+    } finally {
+      setPatchBusy(false);
+    }
+  };
+
   const openPullRequest = async () => {
     if (!proposal || pr.state === "running" || selected.size === 0) return;
     setPr({ state: "running" });
@@ -208,7 +230,24 @@ export default function FixPane({ repo, model, onCount, onShowTab }) {
       </ul>
       <ScannerNotes proposal={proposal} />
 
-      {ready.length > 0 && (
+      {ready.length > 0 && proposal.pull_requests_enabled === false && (
+        <div className="pr-box" ref={prBox}>
+          <h3>Get these fixes</h3>
+          <p className="notice">
+            <strong>{proposal.repository}</strong> doesn't accept pull requests on GitHub: its maintainers turned them off,
+            usually because the project takes changes through its own tracker. Download the selected fixes as a patch,
+            then send them the way the project's contributing guide asks.
+          </p>
+          <div className="pr-actions">
+            <button type="button" className="primary" disabled={selected.size === 0 || patchBusy} onClick={downloadPatch}>
+              {patchBusy ? "Preparing…" : `Download patch${selected.size ? ` with ${plural(selected.size, "fix", "fixes")}` : ""}`}
+            </button>
+            <span className="muted small">{selected.size ? <>Apply it with <code>git apply</code>.</> : "Select at least one fix."}</span>
+          </div>
+        </div>
+      )}
+
+      {ready.length > 0 && proposal.pull_requests_enabled !== false && (
         <div className="pr-box" ref={prBox}>
           <h3>Open a pull request</h3>
           <label htmlFor="pr-title" className="field-label">Title</label>
@@ -217,6 +256,12 @@ export default function FixPane({ repo, model, onCount, onShowTab }) {
           <p className="muted small">Opened from your GitHub account. If you can't push to this repository,
             it's forked to your account first. Nothing is merged: the maintainers review it.</p>
           <PrActions account={account} count={selected.size} busy={pr.state === "running"} onSignIn={signIn} onOpen={openPullRequest} />
+          <p className="muted small patch-alt">
+            Prefer to apply them yourself?{" "}
+            <button type="button" className="linkish" disabled={selected.size === 0 || patchBusy} onClick={downloadPatch}>
+              {patchBusy ? "Preparing patch…" : "Download the selected fixes as a patch"}
+            </button>
+          </p>
           <Steps labels={labels(PR_STEPS)} active={prStep} hidden={pr.state !== "running"} />
           {pr.state === "done" && <PrSuccess data={pr.data} />}
           {pr.state === "error" && <p className="fix-error">{pr.message}</p>}

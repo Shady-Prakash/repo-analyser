@@ -144,6 +144,9 @@ def fetch_repository_info(repo: str) -> dict:
         "last_push_utc": data.get("pushed_at"),
         "archived": data.get("archived"),
         "license": (data.get("license") or {}).get("name"),
+        # Maintainers can turn these off, e.g. when GitHub is only a mirror of their own tracker.
+        "pull_requests_enabled": data.get("has_pull_requests") is not False,
+        "issues_enabled": data.get("has_issues") is not False,
     }
 
 
@@ -342,12 +345,26 @@ def list_page(repo: str, kind: str, page: int = 1) -> dict:
     return _page_result(kind, items, page, total=int(data.get("total_count", len(items))))
 
 
-def fetch_lists(repo: str, open_issues_and_prs=None) -> tuple[dict, list]:
-    """First page of every list. Failures become warnings, not errors."""
+TURNED_OFF = {
+    "issues": "Issues are turned off for this repository on GitHub. The project likely uses its own tracker.",
+    "pull_requests": "Pull requests are turned off for this repository on GitHub. "
+                     "Check the project's contributing guide for how it takes changes.",
+}
+
+
+def fetch_lists(repo: str, open_issues_and_prs=None, turned_off=()) -> tuple[dict, list]:
+    """First page of every list. Failures become warnings, not errors.
+
+    Kinds in `turned_off` (disabled by the maintainers) aren't requested: they say so instead.
+    """
     lists, warnings = {}, []
     names = {"issues": "issues", "pull_requests": "pull requests",
              "workflows": "workflows", "contributors": "contributors"}
     for kind in LIST_KINDS:
+        if kind in turned_off:
+            lists[kind] = _page_result(kind, [], 1, total=0)
+            lists[kind]["turned_off"] = TURNED_OFF[kind]
+            continue
         try:
             lists[kind] = list_page(repo, kind, 1)
         except AnalysisError as exc:
@@ -755,7 +772,9 @@ def analyze_repository(repository: str, *, use_ai: bool = True,
         facts["sample_warnings"] = warnings
     facts["excerpt_paths"] = list(samples)
 
-    activity, activity_warnings = fetch_lists(repo, facts.get("open_issues"))
+    turned_off = [kind for kind, on in (("issues", facts.get("issues_enabled", True)),
+                                        ("pull_requests", facts.get("pull_requests_enabled", True))) if not on]
+    activity, activity_warnings = fetch_lists(repo, facts.get("open_issues"), turned_off)
     for kind, key in (("issues", "open_issues_total"), ("pull_requests", "open_pull_requests_total"),
                       ("workflows", "workflows_total")):
         facts[key] = activity[kind]["total"]

@@ -423,6 +423,7 @@ def generate_fixes(repository: str) -> dict:
         "id": uuid.uuid4().hex,
         "created": time.time(),
         "repository": info["repository"],
+        "pull_requests_enabled": info.get("pull_requests_enabled", True),
         "branch": branch,
         "base_sha": base_sha,
         "model": provider.label,
@@ -456,6 +457,7 @@ def public_view(proposal: dict) -> dict:
         "files_scanned": proposal.get("files_scanned", len(proposal["files_reviewed"])),
         "checked_by": proposal.get("checked_by"),
         "scanner_notes": proposal.get("scanner_notes", []),
+        "pull_requests_enabled": proposal.get("pull_requests_enabled", True),
         "findings": [{k: f.get(k) for k in keep} for f in proposal["findings"]],
     }
 
@@ -552,3 +554,20 @@ def pull_request_text(proposal: dict, applied: list, title: str = "") -> tuple[s
     details = "\n".join(f"- {f['title']} ({f['file']})" for f in applied)
     message = f"{pr_title}\n\n{details}\n"
     return message, pr_title, body
+
+
+def make_patch(proposal: dict, changes: dict[str, str]) -> str:
+    """The chosen fixes as one patch that `git apply` accepts, for projects that don't take PRs."""
+    out = [f"# Fixes suggested by Repo Analyser for {proposal['repository']} "
+           f"at {proposal['base_sha'][:12]} ({proposal['branch']})",
+           "# Review them, then apply from the repository's folder with:  git apply <this file>", ""]
+    for path in sorted(changes):
+        before = proposal["contents"][path].splitlines(keepends=True)
+        after = changes[path].splitlines(keepends=True)
+        out.append(f"diff --git a/{path} b/{path}")
+        for line in difflib.unified_diff(before, after, f"a/{path}", f"b/{path}"):
+            if line.endswith("\n"):
+                out.append(line[:-1])
+            else:  # the file's last line has no newline
+                out.extend([line, "\\ No newline at end of file"])
+    return "\n".join(out) + "\n"

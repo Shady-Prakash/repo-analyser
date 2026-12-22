@@ -13,7 +13,7 @@ from typing import List, Optional
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -378,6 +378,23 @@ def read_fixes(proposal_id: str):
     return fixer.public_view(get_proposal(proposal_id))
 
 
+class PatchRequest(BaseModel):
+    finding_ids: List[str] = Field(..., min_length=1, max_length=fixer.MAX_FINDINGS)
+
+
+@app.post("/api/fixes/{proposal_id}/patch")
+def download_patch(proposal_id: str, body: PatchRequest):
+    """The chosen fixes as a .patch file. Needs no sign-in: nothing is written to GitHub."""
+    proposal = get_proposal(proposal_id)
+    changes, _, skipped = fixer.build_changes(proposal, body.finding_ids)
+    if not changes:
+        reasons = "; ".join(reason for _, reason in skipped) or "Select at least one fix that can be applied."
+        raise HTTPException(400, f"Nothing to download. {reasons}")
+    name = proposal["repository"].replace("/", "__") + "-fixes.patch"
+    return PlainTextResponse(fixer.make_patch(proposal, changes), media_type="text/x-diff",
+                             headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
 @app.post("/api/fixes/{proposal_id}/pull-request")
 def create_pull_request(proposal_id: str, body: PullRequestRequest, request: Request):
     """Commit the chosen fixes to a new branch and open a PR from the signed-in user's account."""
@@ -386,6 +403,9 @@ def create_pull_request(proposal_id: str, body: PullRequestRequest, request: Req
     if not session:
         raise HTTPException(401, "Sign in with GitHub to open a pull request.")
     proposal = get_proposal(proposal_id)
+    if proposal.get("pull_requests_enabled") is False:   # known before forking anything
+        raise HTTPException(409, f"{proposal['repository']} doesn't accept pull requests on GitHub: its "
+                                 "maintainers turned them off. Download the fixes as a patch instead.")
     check_rate_limit(client_ip(request), "pr", PR_RATE_LIMIT)
 
     changes, applied, skipped = fixer.build_changes(proposal, body.finding_ids)

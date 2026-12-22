@@ -22,6 +22,7 @@ export function normaliseListing(kind, value) {
 }
 
 export function countLabel(data) {
+  if (data.turned_off) return "off";
   if (data.total !== null && data.total !== undefined) return compact(data.total);
   if (data.total_pages > 1) return `${compact((data.total_pages - 1) * data.per_page)}+`;
   if (data.has_next) return `${data.items.length}+`;

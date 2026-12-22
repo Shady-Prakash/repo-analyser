@@ -70,14 +70,16 @@ export default function ListPane({ repo, kind, first, title, subtitle, links, no
           <p className="muted small">{subtitle}</p>
         </div>
         <div className="actions">
-          {links.map(([label, href, primary]) => (
+          {(first.turned_off ? [] : links).map(([label, href, primary]) => (
             <ExternalLink key={label} href={href} className={primary ? "primary small-btn" : "ghost"}>{label}</ExternalLink>
           ))}
         </div>
       </div>
       <ul ref={listRef} className={`${listClass}${loadingPage !== null ? " is-loading" : ""}`}
           aria-busy={loadingPage !== null || undefined} style={{ minHeight }}>
-        {data.error && !data.items.length
+        {first.turned_off
+          ? <li className="empty">{first.turned_off}</li>
+          : data.error && !data.items.length
           ? <li className="empty">{data.error}</li>
           : data.items.length
             ? data.items.map(renderItem)

@@ -148,6 +148,10 @@ def open_pull_request(token: str, proposal: dict, changes: dict, commit_message:
 
     info, _ = _step("reading the repository", f"Check that {repo} still exists and is public.",
                     lambda: github_request(f"repos/{repo}", token=token))
+    if info.get("has_pull_requests") is False:
+        raise PullRequestError(
+            f"{repo} doesn't accept pull requests on GitHub: its maintainers turned them off. "
+            "Download the fixes as a patch instead and send them the way the project asks.")
     can_push = bool((info.get("permissions") or {}).get("push"))
     in_org = (info.get("owner") or {}).get("type") == "Organization"
     write_404 = (f"Your sign-in can read {repo} but GitHub didn't let it write there. "

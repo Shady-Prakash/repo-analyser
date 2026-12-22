@@ -332,6 +332,46 @@ def test_write_404_names_the_step_and_what_to_do(monkeypatch):
     assert sum(1 for m, path, _ in fake.calls if path.endswith("/git/trees")) == 1
 
 
+def test_pull_requests_turned_off_stops_before_forking(monkeypatch):
+    fake = FakeGitHub(False)
+    real = fake.__call__
+
+    def no_prs(path, **kwargs):
+        data, link = real(path, **kwargs)
+        return ({**data, "has_pull_requests": False} if path == "repos/o/r" else data), link
+
+    monkeypatch.setattr(github_pr, "github_request", no_prs)
+    with pytest.raises(github_pr.PullRequestError, match="doesn't accept pull requests"):
+        github_pr.open_pull_request("user-token", proposal_with({"findings": []}), {"app.py": "new"}, "m", "T", "B")
+    assert not any(method == "POST" for method, _, _ in fake.calls)   # no fork, no branch
+
+
+def test_patch_applies_with_git(tmp_path):
+    import shutil
+    import subprocess
+    contents = {"app.py": SOURCE, "lib/no_newline.py": "a = 1\nb = 2"}
+    proposal = proposal_with({"findings": [
+        {"file": "app.py", "line": 2, "severity": "high", "category": "bug", "title": "Zero division",
+         "edits": [{"search": "    return a / b", "replace": "    return a / b if b else 0"}]},
+        {"file": "lib/no_newline.py", "line": 2, "severity": "low", "category": "quality", "title": "Name",
+         "edits": [{"search": "b = 2", "replace": "b = 3"}]},
+    ]}, contents)
+    changes, applied, _ = fixer.build_changes(proposal, ["F1", "F2"])
+    patch = fixer.make_patch(proposal, changes)
+    assert patch.startswith("# Fixes suggested by Repo Analyser for o/r")
+    assert "diff --git a/app.py b/app.py" in patch and "\\ No newline at end of file" in patch
+    if not shutil.which("git"):
+        pytest.skip("git is not installed")
+    for path, text in contents.items():
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / path).write_text(text)
+    (tmp_path / "fixes.patch").write_text(patch)
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "apply", "fixes.patch"], cwd=tmp_path, check=True)
+    assert (tmp_path / "app.py").read_text() == changes["app.py"]
+    assert (tmp_path / "lib/no_newline.py").read_text() == "a = 1\nb = 3"
+
+
 def test_branch_name_retries_when_taken(monkeypatch):
     attempts = []
 

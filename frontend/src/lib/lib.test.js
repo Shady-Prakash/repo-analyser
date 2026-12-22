@@ -53,3 +53,9 @@ describe("waits", () => {
     expect(spokenWait(125 * 60000)).toBe("2 hours 5 minutes");
   });
 });
+
+describe("turned-off lists", () => {
+  it("label the tab count 'off'", () => {
+    expect(countLabel({ turned_off: "Pull requests are turned off", total: 0, items: [] })).toBe("off");
+  });
+});

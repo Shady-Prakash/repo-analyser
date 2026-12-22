@@ -406,6 +406,20 @@ def test_plain_text_answers_are_not_retried(monkeypatch):
     assert analyser.ai_chat([], temperature=0, max_tokens=10)[0] == "a long review that stopped"
     assert len(fake.calls) == 1
 
+
+def test_turned_off_lists_are_not_requested(monkeypatch):
+    asked = []
+
+    def fake_list(repo, kind, page):
+        asked.append(kind)
+        return analyser._page_result(kind, [], 1, total=0)
+
+    monkeypatch.setattr(analyser, "list_page", fake_list)
+    lists, warnings = analyser.fetch_lists("o/r", 0, turned_off=["pull_requests"])
+    assert "pull_requests" not in asked and not warnings
+    assert "turned off" in lists["pull_requests"]["turned_off"]
+
+
 # ---------- settings ----------
 
 def test_config_reads_env_file_then_environment(tmp_path, monkeypatch):

@@ -139,3 +139,7 @@
   .select-option { padding: 12px 10px; }
 }
 @keyframes sheet-in { from { opacity: 0; transform: translateY(16px); } }
+
+/* Fix with AI: the patch alternative under the pull request button */
+.patch-alt { margin: 10px 0 0; }
+.patch-alt .linkish[disabled] { opacity: 0.5; cursor: not-allowed; }
