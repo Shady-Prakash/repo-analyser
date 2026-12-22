@@ -48,6 +48,7 @@ _oauth_states: dict[str, tuple] = {}  # state -> (next path, expires)
 
 class FixRequest(BaseModel):
     repository: str = Field(..., min_length=3, max_length=200)
+    model: Optional[str] = Field(None, max_length=200)   # a model id from /api/config, or "auto"
 
 
 class PullRequestRequest(BaseModel):
@@ -59,6 +60,7 @@ class AnalyzeRequest(BaseModel):
     repository: str = Field(..., min_length=3, max_length=200)
     use_ai: bool = True
     include_samples: bool = True
+    model: Optional[str] = Field(None, max_length=200)   # a model id from /api/config, or "auto"
 
 
 def client_ip(request: Request) -> str:
@@ -141,6 +143,11 @@ def config():
         "ai_available": bool(analyser.ai_providers()),
         "model": model_name(),
         "fallback_models": [p.label for p in analyser.ai_providers()[1:]],
+        # What the model picker offers, besides "Auto" (the whole chain, in this order).
+        "models": [{"id": p.id, "label": p.label, "provider": p.name,
+                    "role": usage.ROLES[min(i, 2)],
+                    "paused": analyser._paused_wait(p.id)}
+                   for i, p in enumerate(analyser.all_ai_providers())],
         "rate_limit_per_minute": RATE_LIMIT,
         "cache_minutes": CACHE_SECONDS // 60,
         "fixes_available": bool(analyser.ai_providers()),
@@ -157,7 +164,12 @@ def analyze(body: AnalyzeRequest, request: Request):
     except AnalysisError as exc:
         raise HTTPException(400, str(exc)) from exc
 
-    key = ("report", repo.lower(), body.use_ai, body.include_samples)
+    try:
+        analyser.choose_model(body.model if body.use_ai else None)
+    except AnalysisError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    picked = analyser.chosen_model.get() if body.use_ai else None
+    key = ("report", repo.lower(), body.use_ai, body.include_samples, picked)
     cached = cache_get(key)
     if cached:
         return {**cached, "cached": True}
@@ -314,7 +326,7 @@ def ai_usage(request: Request):
     if not session:
         raise HTTPException(401, "Sign in with GitHub to see AI usage.")
     login = session["user"].get("login")
-    return usage.snapshot(analyser.ai_providers(), login, paused=analyser._paused_wait)
+    return usage.snapshot(analyser.all_ai_providers(), login, paused=analyser._paused_wait)
 
 
 # ---------- AI fixes and pull requests ----------
@@ -344,6 +356,10 @@ def create_fixes(body: FixRequest, request: Request):
         raise HTTPException(400, str(exc)) from exc
     if not analyser.ai_providers():
         raise HTTPException(503, "AI fixes need GROQ_API_KEY on the server.")
+    try:
+        analyser.choose_model(body.model)
+    except AnalysisError as exc:
+        raise HTTPException(400, str(exc)) from exc
     check_rate_limit(client_ip(request), "fixes", FIX_RATE_LIMIT)
     try:
         signed_in_as(request)

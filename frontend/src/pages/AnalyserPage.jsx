@@ -6,6 +6,8 @@ import { ErrorPanel, LoadingPanel } from "../components/StatusPanels.jsx";
 import { useApp } from "../context/AppContext.jsx";
 import { useToast } from "../context/ToastContext.jsx";
 import { useRecent } from "../hooks/useRecent.js";
+import { useStoredState } from "../hooks/useStoredState.js";
+import { AUTO } from "../components/ModelPicker.jsx";
 import { api } from "../lib/api.js";
 import { isValidRepo, normaliseRepo } from "../lib/format.js";
 
@@ -24,6 +26,9 @@ export default function AnalyserPage({ active }) {
   const lastRequest = useRef(null);
   const inputRef = useRef(null);
   const aiAvailable = !config.loaded || config.ai_available !== false;
+  const [storedModel, setModel] = useStoredState("repo-analyser.model", AUTO);
+  // A model remembered from before that this server no longer offers falls back to Auto.
+  const model = config.loaded && !(config.models || []).some((m) => m.id === storedModel) ? AUTO : storedModel;
 
   const validate = (value) => {
     const repo = normaliseRepo(value);
@@ -38,7 +43,7 @@ export default function AnalyserPage({ active }) {
     controller.current?.abort();
     const abort = new AbortController();
     controller.current = abort;
-    const body = { repository: repo, use_ai: ai && aiAvailable, include_samples: samples };
+    const body = { repository: repo, use_ai: ai && aiAvailable, include_samples: samples, model };
     lastRequest.current = body;
     setState({ phase: "loading", body });
     try {
@@ -61,7 +66,7 @@ export default function AnalyserPage({ active }) {
     } finally {
       if (controller.current === abort) controller.current = null;
     }
-  }, [useAi, aiAvailable, samples, addRecent, toast, result]);  // eslint-disable-line react-hooks/exhaustive-deps
+  }, [useAi, aiAvailable, samples, model, addRecent, toast, result]);  // eslint-disable-line react-hooks/exhaustive-deps
 
   const pick = (repo) => { setInput(repo); analyse(repo); };
   const rerunWithAi = () => {
@@ -109,7 +114,7 @@ export default function AnalyserPage({ active }) {
       <SearchForm value={input} inputRef={inputRef} error={inputError} busy={state.phase === "loading"}
         onChange={(v) => { setInput(v); if (inputError) validate(v); }} onSubmit={() => analyse(input)}
         useAi={useAi} onUseAi={setUseAi} aiAvailable={aiAvailable} samples={samples} onSamples={setSamples}
-        recent={recent} onPick={pick} onClearRecent={clearRecent} />
+        recent={recent} onPick={pick} onClearRecent={clearRecent} model={model} onModel={setModel} />
 
       {state.phase === "loading" && (
         <LoadingPanel key={state.body.repository + state.body.use_ai} repo={state.body.repository}
@@ -122,7 +127,7 @@ export default function AnalyserPage({ active }) {
       {result && (
         <div hidden={state.phase !== "result"}>
           <ErrorBoundary>
-            <Result key={result.report.facts.repository} report={result.report} runId={result.runId} onRerunWithAi={rerunWithAi} />
+            <Result key={result.report.facts.repository} report={result.report} runId={result.runId} onRerunWithAi={rerunWithAi} model={model} />
           </ErrorBoundary>
         </div>
       )}

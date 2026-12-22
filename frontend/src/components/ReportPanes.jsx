@@ -80,7 +80,7 @@ export const RawPane = memo(function RawPane({ report }) {
   return <pre>{json}</pre>;
 });
 
-export const ReviewPane = memo(function ReviewPane({ report, onRerun }) {
+export const ReviewPane = memo(function ReviewPane({ report, onRerun, picked }) {
   const copy = useCopy();
   const repo = report.facts.repository;
   const html = useMemo(() => (report.ai_ok ? renderMarkdown(report.review) : ""), [report]);
@@ -106,7 +106,7 @@ export const ReviewPane = memo(function ReviewPane({ report, onRerun }) {
           // Safe: renderMarkdown escapes the model's text before adding any markup.
           ? <div dangerouslySetInnerHTML={{ __html: html }} />
           : wait
-            ? <WaitCard wait={wait} what="The AI review" onRetry={onRerun} />
+            ? <WaitCard wait={wait} what="The AI review" onRetry={onRerun} picked={picked} />
             : <p className="notice">{report.review}</p>}
       </article>
       <p className="muted small disclaimer">AI output can be wrong. Check claims against the cited files.</p>

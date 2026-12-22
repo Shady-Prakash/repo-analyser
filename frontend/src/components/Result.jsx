@@ -22,7 +22,7 @@ function firstTab(report) {
 }
 
 /** The analysed repository: header, then tabbed sections. Panes mount on first visit and stay mounted. */
-export default function Result({ report, runId, onRerunWithAi }) {
+export default function Result({ report, runId, onRerunWithAi, model }) {
   const f = report.facts;
   const repo = f.repository;
   const copy = useCopy();
@@ -100,11 +100,11 @@ export default function Result({ report, runId, onRerunWithAi }) {
       <Tabs tabs={tabs} selected={tab} onSelect={selectTab} label="Report sections" />
 
       {pane("overview", <OverviewPane facts={f} />)}
-      {pane("review", <ReviewPane report={report} onRerun={onRerunWithAi} />)}
+      {pane("review", <ReviewPane report={report} onRerun={onRerunWithAi} picked={model !== "auto"} />)}
       {/* Fix with AI always mounts: it restores a selection kept across GitHub sign-in. */}
       <TabPanel id="fix" selected={tab === "fix"}>
         <Suspense fallback={<p className="muted">Loading…</p>}>
-          <FixPane repo={repo} onCount={setFixCount} onShowTab={selectTab} />
+          <FixPane repo={repo} model={model} onCount={setFixCount} onShowTab={selectTab} />
         </Suspense>
       </TabPanel>
       {pane("issues", <ListPane key={runId} repo={repo} kind="issues" first={lists.issues}

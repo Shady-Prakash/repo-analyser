@@ -1,11 +1,12 @@
 import { memo } from "react";
 import { GitHubIcon } from "./Icons.jsx";
+import ModelPicker from "./ModelPicker.jsx";
 
 const EXAMPLES = ["expressjs/express", "pallets/flask", "gin-gonic/gin"];
 
 export default function SearchForm({
   value, onChange, onSubmit, error, busy, inputRef,
-  useAi, onUseAi, aiAvailable, samples, onSamples, recent, onPick, onClearRecent,
+  useAi, onUseAi, aiAvailable, samples, onSamples, recent, onPick, onClearRecent, model, onModel,
 }) {
   return (
     <section className="hero">
@@ -35,6 +36,7 @@ export default function SearchForm({
             <span className="track" aria-hidden="true" />
             <span>AI review {!aiAvailable && <span className="muted small">(off: add GROQ_API_KEY to the server)</span>}</span>
           </label>
+          <ModelPicker value={model} onChange={onModel} disabled={!useAi || !aiAvailable} />
           <label className="switch">
             <input type="checkbox" checked={samples} onChange={(e) => onSamples(e.target.checked)} />
             <span className="track" aria-hidden="true" />

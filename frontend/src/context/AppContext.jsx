@@ -20,6 +20,10 @@ export function AppProvider({ children }) {
     });
   }, []);
 
+  const refreshConfig = useCallback(() => {
+    api("/api/config").then((cfg) => setConfig((c) => ({ ...c, ...cfg }))).catch(() => {});
+  }, []);
+
   const signIn = useCallback(() => {
     const pending = pendingFix.current?.();
     const url = new URL(location.href);
@@ -40,9 +44,9 @@ export function AppProvider({ children }) {
   const sessionExpired = useCallback(() => setAccount((a) => ({ ...a, signed_in: false, user: null })), []);
 
   const value = useMemo(() => ({
-    config, account, signIn, signOut, sessionExpired,
+    config, account, signIn, signOut, sessionExpired, refreshConfig,
     registerPendingFix: (getter) => { pendingFix.current = getter; },
-  }), [config, account, signIn, signOut, sessionExpired]);
+  }), [config, account, signIn, signOut, sessionExpired, refreshConfig]);
 
   return <AppContext.Provider value={value}>{children}</AppContext.Provider>;
 }

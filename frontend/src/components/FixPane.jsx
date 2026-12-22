@@ -24,7 +24,7 @@ const PR_STEPS = [
 const labels = (steps) => steps.map(([label]) => label);
 
 /** Find issues with AI, review each fix, then open a pull request from the user's account. */
-export default function FixPane({ repo, onCount, onShowTab }) {
+export default function FixPane({ repo, model, onCount, onShowTab }) {
   const { config, account, signIn, sessionExpired, registerPendingFix } = useApp();
   const toast = useToast();
   const [phase, setPhase] = useState("intro");   // intro | loading | error | wait | results
@@ -87,7 +87,7 @@ export default function FixPane({ repo, onCount, onShowTab }) {
     if (phase === "loading") return;
     setPhase("loading");
     try {
-      showFixes(await api("/api/fixes", { method: "POST", body: { repository: repo } }));
+      showFixes(await api("/api/fixes", { method: "POST", body: { repository: repo, model } }));
     } catch (err) {
       const retryWait = err.status === 429 && err.data?.detail?.wait;
       if (retryWait?.seconds) { setWait(retryWait); setPhase("wait"); return; }
@@ -171,7 +171,9 @@ export default function FixPane({ repo, onCount, onShowTab }) {
       </section>
     );
   }
-  if (phase === "wait") return <section><WaitCard wait={wait} what="Fix with AI" onRetry={start} /></section>;
+  if (phase === "wait") {
+    return <section><WaitCard wait={wait} what="Fix with AI" onRetry={start} picked={model !== "auto"} /></section>;
+  }
 
   const bySeverity = (s) => findings.filter((f) => f.severity === s).length;
   const files = new Set(chosen.map((f) => f.file)).size;

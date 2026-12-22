@@ -322,6 +322,34 @@ def test_broken_fallback_is_skipped(monkeypatch):
     assert not ok and wait["scope"] == "day"  # Groq's wait wins over the broken fallbacks
 
 
+
+def test_picked_model_is_used_alone(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test")
+    fake = FakeAI({"openai/gpt-oss-120b": "from 120b", "openai/gpt-oss-20b": "from 20b"})
+    monkeypatch.setattr(analyser, "_client", fake)
+    analyser.choose_model("Groq:openai/gpt-oss-20b")
+    text, ok, _ = analyser.analyze_with_ai_details({}, {})
+    assert ok and text == "from 20b" and [c[1] for c in fake.calls] == ["openai/gpt-oss-20b"]
+    assert analyser.last_answer_model() == ("openai/gpt-oss-20b", False)   # picked, not a fallback
+    assert len(analyser.all_ai_providers()) == 2                           # the full chain is unchanged
+
+
+def test_picked_model_waits_instead_of_falling_back(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test")
+    fake = FakeAI({"openai/gpt-oss-120b": FakeStatusError(429, DAILY_LIMIT), "openai/gpt-oss-20b": "fine"})
+    monkeypatch.setattr(analyser, "_client", fake)
+    analyser.choose_model("Groq:openai/gpt-oss-120b")
+    text, ok, wait = analyser.analyze_with_ai_details({}, {})
+    assert not ok and wait["scope"] == "day" and len(fake.calls) == 1
+    analyser.choose_model("auto")   # back on Auto, the backup answers
+    assert analyser.analyze_with_ai_details({}, {})[:2] == ("fine", True)
+
+
+def test_unknown_model_is_refused(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test")
+    with pytest.raises(analyser.AnalysisError):
+        analyser.choose_model("Groq:not-a-model")
+
 # ---------- settings ----------
 
 def test_config_reads_env_file_then_environment(tmp_path, monkeypatch):

@@ -300,3 +300,21 @@ def test_usage_rolls_over_at_midnight(monkeypatch):
     snap = usage.snapshot([provider], None)
     assert snap["models"][0]["tokens_today"] == 0
     assert snap["history"][-2]["tokens"] == 10      # yesterday kept in the history
+
+
+
+# ---------- model picker ----------
+
+def test_config_lists_models_for_the_picker(client, monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test")
+    models = client.get("/api/config").json()["models"]
+    assert [(m["id"], m["role"], m["paused"]) for m in models] == [
+        ("Groq:openai/gpt-oss-120b", "Main model", None), ("Groq:openai/gpt-oss-20b", "Backup", None)]
+
+
+def test_analyse_rejects_an_unknown_model(client, monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test")
+    response = client.post("/api/analyze", json={"repository": "a/b", "model": "Groq:nope"})
+    assert response.status_code == 400 and "isn't available" in response.json()["detail"]
+    response = client.post("/api/fixes", json={"repository": "a/b", "model": "Groq:nope"})
+    assert response.status_code == 400

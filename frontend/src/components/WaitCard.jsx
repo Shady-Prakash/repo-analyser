@@ -6,7 +6,7 @@ import { HourglassIcon } from "./Icons.jsx";
 
 /* A countdown while every AI model is rate limited. The server decides when that is,
    so the page never keeps its own copy of a countdown between visits. */
-export default function WaitCard({ wait, what, onRetry }) {
+export default function WaitCard({ wait, what, onRetry, picked = false }) {
   const toast = useToast();
   const [readyAt] = useState(() => Date.now() + wait.seconds * 1000);
   const [ready, setReady] = useState(false);
@@ -42,7 +42,9 @@ export default function WaitCard({ wait, what, onRetry }) {
             {ready ? "Try again now" : `Try again in ${formatWait(left)}`}
           </button>
           <span className="muted small wait-note">
-            Groq's free plan allows a set amount of AI use per {daily ? "day" : "minute"}.
+            {picked && !ready
+              ? <>The model you picked is busy. Choose <strong>Auto</strong> or another model above the search box to try now.</>
+              : `Groq's free plan allows a set amount of AI use per ${daily ? "day" : "minute"}.`}
           </span>
         </div>
       </div>

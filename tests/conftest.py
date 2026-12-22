@@ -15,5 +15,8 @@ def no_local_env_file(monkeypatch, tmp_path):
     import usage
     monkeypatch.setenv("USAGE_FILE", str(tmp_path / "usage.json"))
     usage.reset_for_tests()
+    import analyser
+    token = analyser.chosen_model.set(None)   # every test starts on "Auto"
     yield
+    analyser.chosen_model.reset(token)
     usage.reset_for_tests()

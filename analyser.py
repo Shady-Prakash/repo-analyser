@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextvars
 import json
 import re
 import threading
@@ -439,7 +440,31 @@ class Provider:
         return self.model if self.name == "Groq" else f"{self.model} via Ollama"
 
 
+# The model the person picked for this request; None means "Auto": the whole fallback chain.
+chosen_model: contextvars.ContextVar[str | None] = contextvars.ContextVar("chosen_model", default=None)
+
+
+def choose_model(model_id: str | None) -> None:
+    """Use only this model for the current request ("auto" or None: the whole chain).
+
+    Raises AnalysisError for a model this server doesn't offer.
+    """
+    if model_id in (None, "", "auto"):
+        chosen_model.set(None)
+        return
+    if model_id not in {p.id for p in all_ai_providers()}:
+        raise AnalysisError("That AI model isn't available on this server. Pick another one.")
+    chosen_model.set(model_id)
+
+
 def ai_providers() -> list[Provider]:
+    """The models this request may use: the one picked, or the whole chain on Auto."""
+    chain = all_ai_providers()
+    picked = chosen_model.get()
+    return [p for p in chain if p.id == picked] or chain if picked else chain
+
+
+def all_ai_providers() -> list[Provider]:
     """The models to try, in order: Groq primary, Groq fallback, then Ollama if set up."""
     chain = []
     key = groq_key()
@@ -655,7 +680,7 @@ def check_ai() -> int:
         print(explain_ai_error(exc, model, key))
         return 1
     print("AI review is ready.")
-    print("Models tried in order:", " -> ".join(p.label for p in ai_providers()))
+    print("Models tried in order:", " -> ".join(p.label for p in all_ai_providers()))
     return 0
 
 
