@@ -21,6 +21,7 @@ from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 import config
+import usage
 
 DEFAULT_MODEL = config.DEFAULTS["GROQ_MODEL"]  # only used in help text
 MAX_SAMPLE_BYTES = 100_000
@@ -479,8 +480,15 @@ def _call(provider: Provider, messages: list, temperature: float, max_tokens: in
         options["max_tokens"] = max_tokens
     if json_mode:
         options["response_format"] = {"type": "json_object"}
-    response = _client(provider).chat.completions.create(
-        model=provider.model, messages=messages, temperature=temperature, **options)
+    completions = _client(provider).chat.completions
+    raw_api = getattr(completions, "with_raw_response", None)
+    if raw_api is not None:  # the real SDK: keep the rate-limit headers
+        raw = raw_api.create(model=provider.model, messages=messages, temperature=temperature, **options)
+        response, headers = raw.parse(), raw.headers
+    else:
+        response, headers = completions.create(
+            model=provider.model, messages=messages, temperature=temperature, **options), None
+    usage.record(provider, getattr(response, "usage", None), headers)
     return response.choices[0].message.content or ""
 
 
@@ -508,6 +516,7 @@ def ai_chat(messages: list, *, temperature: float, max_tokens: int,
         except Exception as exc:  # the SDK raises many error types
             wait = ai_wait_info(exc)
             if wait:
+                usage.record_refusal(provider, exc)
                 note_ai_wait(provider.id, wait)
                 waits.append(wait)
                 continue

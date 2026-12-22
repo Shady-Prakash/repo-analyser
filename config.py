@@ -29,16 +29,27 @@ DEFAULTS = {
     "GITHUB_URL": "https://github.com",
     # This site's public address, for the GitHub sign-in callback. Empty: taken from the request.
     "PUBLIC_URL": "",
+    # Token usage page. Groq doesn't report daily token limits in its headers: these are
+    # used until Groq states the real numbers (they are then learned automatically).
+    "USAGE_DAILY_TOKEN_LIMITS": "openai/gpt-oss-120b=200000, openai/gpt-oss-20b=200000",
+    "USAGE_FILE": ".data/usage.json",
     # Limits
     "RATE_LIMIT_PER_MINUTE": "5",
     "LIST_RATE_LIMIT_PER_MINUTE": "40",
     "FIX_RATE_LIMIT_PER_MINUTE": "3",
     "PR_RATE_LIMIT_PER_MINUTE": "3",
     "CACHE_SECONDS": "600",
-    "FIX_MAX_FILES": "4",
-    "FIX_MAX_FILE_BYTES": "8000",
-    "FIX_MAX_TOTAL_BYTES": "11000",
-    "FIX_MAX_OUTPUT_TOKENS": "3200",
+    # Fix with AI. Sized for Groq's free plan: about 8,000 tokens per request per minute,
+    # counting the code sent and room for the answer. Raise these on a paid plan.
+    "FIX_MAX_FILES": "5",            # files the AI reads (whole, or an excerpt of a large one)
+    "FIX_MAX_FILE_BYTES": "8000",    # larger files are sent as excerpts around risky lines
+    "FIX_MAX_TOTAL_BYTES": "9500",   # code sent to the AI in one request
+    "FIX_EXCERPT_BYTES": "3500",     # most of one large file sent as an excerpt
+    "FIX_MAX_OUTPUT_TOKENS": "3000",
+    "FIX_SCAN_FILES": "60",          # files the pattern scanner reads (with GITHUB_TOKEN set)
+    "FIX_SCAN_FILES_NO_TOKEN": "12", # without a token GitHub allows only 60 requests an hour
+    "FIX_SCAN_MAX_BYTES": "200000",  # larger files are not scanned
+    "FIX_DOUBLE_CHECK": "on",        # "off" skips the second AI pass that checks each fix
 }
 
 _file_cache: dict = {"mtime": None, "values": {}}

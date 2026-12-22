@@ -11,3 +11,9 @@ def no_local_env_file(monkeypatch, tmp_path):
     for name in list(config.DEFAULTS) + ["GROQ_API_KEY", "GITHUB_TOKEN", "OLLAMA_API_KEY",
                                          "GITHUB_CLIENT_ID", "GITHUB_CLIENT_SECRET"]:
         monkeypatch.delenv(name, raising=False)
+    # Usage counts go to a throwaway file, never the project's .data folder.
+    import usage
+    monkeypatch.setenv("USAGE_FILE", str(tmp_path / "usage.json"))
+    usage.reset_for_tests()
+    yield
+    usage.reset_for_tests()

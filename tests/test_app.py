@@ -1,3 +1,5 @@
+import re
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -84,11 +86,21 @@ def test_config_reports_ai_availability(client, monkeypatch):
 
 
 
-def test_index_busts_browser_cache(client):
+def test_index_serves_the_react_build(client):
     response = client.get("/")
-    assert "/static/app.js?v=" in response.text
-    assert "/static/style.css?v=" in response.text
+    assert response.status_code == 200
     assert response.headers["cache-control"] == "no-cache"
+    assert '<div id="root">' in response.text
+    asset = re.search(r'/static/app/assets/index-[\w-]+\.js', response.text).group(0)
+    built = client.get(asset)
+    assert built.status_code == 200
+    assert "immutable" in built.headers["cache-control"]
+
+
+def test_settings_pages_serve_the_app(client):
+    for path in ("/settings", "/settings/usage", "/settings/account"):
+        response = client.get(path)
+        assert response.status_code == 200 and '<div id="root">' in response.text
 
 
 def test_list_endpoint_pages_and_caches(client, monkeypatch):
@@ -236,3 +248,55 @@ def test_fixes_rate_limited_returns_wait(client, monkeypatch):
     assert response.status_code == 429
     assert response.headers["retry-after"] == "90"
     assert response.json()["detail"] == {"message": "Today's free AI quota is used up.", "wait": wait}
+
+
+# ---------- AI usage ----------
+
+def test_usage_needs_sign_in(client):
+    assert client.get("/api/usage").status_code == 401
+
+
+def test_usage_reports_tokens_limits_and_your_share(signed_in, monkeypatch):
+    import analyser
+    import usage
+
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test")
+    chain = analyser.ai_providers()
+    tokens = type("U", (), {"total_tokens": 1500, "prompt_tokens": 1000, "completion_tokens": 500})()
+    headers = {"x-ratelimit-limit-requests": "1000", "x-ratelimit-remaining-requests": "998",
+               "x-ratelimit-limit-tokens": "8000", "x-ratelimit-remaining-tokens": "6500",
+               "x-ratelimit-reset-tokens": "11.2s"}
+    token = usage.current_user.set("amy")
+    try:
+        usage.record(chain[0], tokens, headers)
+    finally:
+        usage.current_user.reset(token)
+    usage.record(chain[0], tokens, headers)          # someone else, not signed in
+    refusal = Exception("Rate limit reached for model `openai/gpt-oss-20b` on tokens per day (TPD): "
+                        "Limit 150000, Used 149000, Requested 3000. Please try again in 9m.")
+    usage.record_refusal(chain[1], refusal)
+
+    body = signed_in.get("/api/usage").json()
+    main, backup = body["models"]
+    assert (main["label"], main["role"]) == ("openai/gpt-oss-120b", "Main model")
+    assert main["tokens_today"] == 3000 and main["requests_today"] == 2
+    assert main["daily_limit"] == 200000 and main["daily_limit_source"] == "config"
+    assert main["remaining"] == 197000 and main["used_percent"] == 1.5
+    assert main["tokens_per_minute"] == 8000 and main["tokens_remaining_minute"] == 6500
+    assert main["requests_per_day"] == 1000 and main["requests_remaining_today"] == 998
+    # Learned from Groq's refusal: its real limit and count win over the configured guess.
+    assert backup["daily_limit"] == 150000 and backup["daily_limit_source"] == "groq"
+    assert backup["tokens_today"] == 149000 and backup["remaining"] == 1000
+    assert body["you"]["tokens_today"] == 1500 and body["total_tokens_today"] == 3000
+    assert body["history"][-1]["tokens"] == 3000
+
+
+def test_usage_rolls_over_at_midnight(monkeypatch):
+    import usage
+
+    provider = type("P", (), {"id": "Groq:m", "label": "m", "name": "Groq", "model": "m", "base_url": ""})()
+    usage.record(provider, type("U", (), {"total_tokens": 10})())
+    monkeypatch.setattr(usage, "_today", lambda: "2099-01-01")
+    snap = usage.snapshot([provider], None)
+    assert snap["models"][0]["tokens_today"] == 0
+    assert snap["history"][-2]["tokens"] == 10      # yesterday kept in the history

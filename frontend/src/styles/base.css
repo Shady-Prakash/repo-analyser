@@ -543,3 +543,15 @@ pre code { background: none; padding: 0; }
   display: inline-block; margin-left: 6px; padding: 1px 8px; border-radius: 99px; vertical-align: 1px;
   background: var(--warn-soft); color: var(--text); font-size: 0.74rem; font-weight: 600; cursor: help;
 }
+
+/* Fix checks */
+.fix-checks { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.fcheck { padding: 2px 9px; border-radius: 999px; font-size: 0.75rem; font-weight: 600; cursor: help; }
+.fcheck.ok { background: var(--good-soft); color: var(--good); }
+.fcheck.warn { background: var(--warn-soft); color: var(--warn); }
+.fix-check-note { color: var(--muted); font-size: 0.86rem; border-left: 3px solid var(--warn-soft); padding-left: 10px; }
+.warn-text { color: var(--warn); }
+.scanner-notes { margin-top: 18px; padding: 12px 14px; border: 1px dashed var(--border); border-radius: 10px; }
+.scanner-notes summary { cursor: pointer; font-weight: 600; font-size: 0.92rem; }
+.scanner-notes ul { margin: 10px 0 0; padding: 0; list-style: none; display: grid; gap: 8px; font-size: 0.88rem; }
+.scanner-notes li { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }

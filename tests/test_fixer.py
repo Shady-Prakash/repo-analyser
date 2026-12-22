@@ -1,6 +1,10 @@
+import base64
+import json
+
 import pytest
 
 import fixer
+import scanner
 import github_pr
 from analyser import AnalysisError
 
@@ -90,13 +94,153 @@ def test_pull_request_text():
     assert fixer.pull_request_text(proposal, proposal["findings"], "My title")[1] == "My title"
 
 
-def test_select_source_files_prefers_entry_points_and_skips_tests():
+def test_select_source_files_ranks_risky_paths_and_skips_tests():
     files = {
-        "src/big.py": {"size": 5000}, "main.py": {"size": 100}, "tests/test_x.py": {"size": 50},
-        "dist/bundle.js": {"size": 10}, "huge.py": {"size": 99_999}, "README.md": {"size": 10},
-        "empty.py": {"size": 0},
+        "src/utils/format.py": {"size": 5000}, "main.py": {"size": 100}, "tests/test_x.py": {"size": 50},
+        "dist/bundle.js": {"size": 10}, "api/auth/login.py": {"size": 3000}, "README.md": {"size": 10},
+        "empty.py": {"size": 0}, "static/app.min.js": {"size": 900},
     }
-    assert fixer.select_source_files(files) == ["main.py", "src/big.py"]
+    chosen = fixer.select_source_files(files)
+    assert chosen[0] == "api/auth/login.py"
+    assert set(chosen) == {"api/auth/login.py", "main.py", "src/utils/format.py"}
+
+
+def test_excerpt_keeps_top_and_flagged_lines():
+    text = "".join(f"line {n}\n" for n in range(1, 301))
+    part = fixer.excerpt(text, [150], 3500)
+    assert part.startswith("line 1\n") and "line 150\n" in part and "line 140\n" in part
+    assert "line 80\n" not in part and "lines omitted" in part
+    assert len(part.encode()) <= 3500
+
+
+def test_plan_review_sends_excerpt_of_large_risky_file(monkeypatch):
+    monkeypatch.setattr(fixer, "MAX_FILE_BYTES", 2000)
+    big = "import os\n" + "x = 1\n" * 600 + "os.system(cmd)\n" + "y = 2\n" * 600
+    texts = {"big.py": big, "small.py": "def f():\n    return 1\n", "plain_big.py": "z = 0\n" * 800}
+    files = {p: {"size": len(t)} for p, t in texts.items()}
+    hits = {"big.py": scanner.scan_text("big.py", big)}
+    sent, partial = fixer.plan_review(files, texts, hits)
+    assert list(sent)[0] == "big.py" and partial == ["big.py"]
+    assert "os.system(cmd)" in sent["big.py"] and len(sent["big.py"]) < len(big)
+    assert "small.py" in sent and "plain_big.py" not in sent  # large and unflagged: left out
+
+
+def test_fix_that_breaks_syntax_is_rejected():
+    proposal = proposal_with({"findings": [
+        {"file": "app.py", "severity": "high", "category": "bug", "title": "Broken",
+         "edits": [{"search": "return a / b", "replace": "return (a / b"}]},
+        {"file": "app.py", "severity": "low", "category": "quality", "title": "Fine",
+         "edits": [{"search": "return a / b", "replace": "return a / b if b else 0"}]}]})
+    broken, fine = proposal["findings"]
+    assert broken["status"] == "failed" and "syntax" in broken["reason"]
+    assert fine["status"] == "ready" and fine["syntax"] == "ok"
+
+
+def test_combined_fixes_that_break_syntax_are_skipped(monkeypatch):
+    proposal = proposal_with({"findings": [
+        {"file": "app.py", "severity": "high", "category": "bug", "title": "A",
+         "edits": [{"search": "def div(a, b):", "replace": "def div(a, b):  # checked"}]},
+        {"file": "app.py", "severity": "low", "category": "quality", "title": "B",
+         "edits": [{"search": "def read(path):", "replace": "def read(path):  # ok"}]}]})
+    real = fixer.syntax_check.check_fix
+    calls = []
+
+    def fake(path, before, after):
+        calls.append(after)
+        return "broken" if len(calls) == 2 else real(path, before, after)
+
+    monkeypatch.setattr(fixer.syntax_check, "check_fix", fake)
+    _, applied, skipped = fixer.build_changes(proposal, ["F1", "F2"])
+    assert [f["id"] for f in applied] == ["F1"]
+    assert skipped == [("F2", "Together with another selected fix, this breaks the file's syntax.")]
+
+
+def test_double_check_marks_findings(monkeypatch):
+    proposal = proposal_with({"findings": [
+        {"file": "app.py", "severity": "high", "category": "bug", "title": "One",
+         "edits": [{"search": "return a / b", "replace": "return a / b if b else 0"}]},
+        {"file": "app.py", "severity": "medium", "category": "bug", "title": "Two",
+         "edits": [{"search": "return open(path).read()", "replace": "return open(path, encoding='utf-8').read()"}]},
+        {"file": "app.py", "severity": "low", "category": "quality", "title": "Three",
+         "edits": [{"search": "def read(path):", "replace": "def read_file(path):"}]}]})
+    reply = {"reviews": [
+        {"id": "F1", "verdict": "confirmed", "behaviour_change": True, "note": "Returns 0 instead of raising."},
+        {"id": "F2", "verdict": "doubtful", "note": "Encoding may differ."},
+        {"id": "F3", "verdict": "wrong", "note": "Renaming breaks callers."}]}
+    provider = type("P", (), {"label": "checker-model"})()
+    monkeypatch.setattr(fixer.analyser, "ai_chat", lambda *a, **k: (json.dumps(reply), provider))
+    assert fixer.double_check(proposal["findings"]) == "checker-model"
+    f1, f2, f3 = proposal["findings"]
+    assert f1["check"] == "confirmed" and f1["behaviour_change"] is True
+    assert f2["check"] == "doubtful" and f2["status"] == "ready"
+    assert f3["status"] == "rejected" and "Renaming breaks callers" in f3["reason"]
+    view = fixer.public_view(proposal)
+    assert view["findings"][0]["check_note"] == "Returns 0 instead of raising."
+
+
+def test_double_check_failure_leaves_fixes_unchecked(monkeypatch):
+    proposal = proposal_with({"findings": [
+        {"file": "app.py", "severity": "high", "category": "bug", "title": "One",
+         "edits": [{"search": "return a / b", "replace": "return a / b if b else 0"}]}]})
+
+    def limited(*a, **k):
+        raise fixer.analyser.AIRateLimited("busy", {"seconds": 5, "scope": "minute"})
+
+    monkeypatch.setattr(fixer.analyser, "ai_chat", limited)
+    assert fixer.double_check(proposal["findings"]) is None
+    assert proposal["findings"][0]["check"] == "unchecked" and proposal["findings"][0]["status"] == "ready"
+
+
+def test_unconfirmed_hits_skip_lines_the_ai_reported():
+    hits = {"app.py": [
+        {"file": "app.py", "line": 10, "title": "A", "severity": "high", "category": "security"},
+        {"file": "app.py", "line": 50, "title": "B", "severity": "low", "category": "quality"}],
+        "other.py": [{"file": "other.py", "line": 3, "title": "C", "severity": "high", "category": "security"}]}
+    findings = [{"file": "app.py", "line": 12}]
+    notes = fixer.unconfirmed_hits(hits, findings)
+    assert [(n["file"], n["line"]) for n in notes] == [("other.py", 3), ("app.py", 50)]
+
+
+def test_generate_fixes_end_to_end(monkeypatch):
+    risky = "import os\n\ndef run(cmd):\n    os.system(cmd)\n"
+    tree = {"app.py": {"size": len(risky), "sha": "s1", "mode": "100644"},
+            "util.py": {"size": 20, "sha": "s2", "mode": "100644"},
+            "lib/helpers.py": {"size": 30, "sha": "s3", "mode": "100644"}}
+    blobs = {"s1": risky, "s2": "def f():\n    return 1\n", "s3": "def g():\n    return 2\n"}
+    monkeypatch.setattr(fixer.analyser, "fetch_repository_info",
+                        lambda repo: {"repository": "o/r", "branch": "main"})
+
+    def github_get(path):
+        if "/git/ref/heads/" in path:
+            return {"object": {"sha": "abc1234def"}}
+        sha = path.rsplit("/", 1)[1]
+        return {"content": base64.b64encode(blobs[sha].encode()).decode()}
+
+    monkeypatch.setattr(fixer.analyser, "github_get", github_get)
+    monkeypatch.setattr(fixer.analyser, "inspect_tree", lambda repo, sha: ({}, tree))
+    monkeypatch.setattr(fixer.analyser, "ai_providers", lambda: [object()])
+    sent_payloads = []
+    provider = type("P", (), {"label": "test-model"})()
+
+    def ai_chat(messages, **kwargs):
+        payload = json.loads(messages[1]["content"])
+        sent_payloads.append(payload)
+        if "fixes" in payload:
+            return json.dumps({"reviews": [{"id": "F1", "verdict": "confirmed", "note": "Good."}]}), provider
+        return json.dumps({"summary": "Shell injection.", "findings": [
+            {"file": "app.py", "line": 4, "severity": "high", "category": "security", "title": "Shell injection",
+             "edits": [{"search": "    os.system(cmd)", "replace": "    subprocess.run(cmd.split(), check=True)"}]}]}), provider
+
+    monkeypatch.setattr(fixer.analyser, "ai_chat", ai_chat)
+    proposal = fixer.generate_fixes("o/r")
+    first = sent_payloads[0]
+    assert list(first["files"])[0] == "app.py"           # the flagged file comes first
+    assert first["scanner_hints"][0]["file"] == "app.py"
+    assert proposal["files_scanned"] == 3 and proposal["checked_by"] == "test-model"
+    f1 = proposal["findings"][0]
+    assert f1["status"] == "ready" and f1["check"] == "confirmed" and f1["syntax"] == "ok"
+    message, title, body = fixer.pull_request_text(proposal, [f1])
+    assert "double-checked" in body and "not run or tested" in body and "Claude" not in body
 
 
 class FakeGitHub:

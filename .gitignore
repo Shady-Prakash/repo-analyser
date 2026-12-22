@@ -6,3 +6,4 @@ __pycache__/
 .pytest_cache/
 report*.json
 .DS_Store
+.data/

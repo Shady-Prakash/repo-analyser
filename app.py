@@ -21,6 +21,7 @@ import analyser
 import config as settings
 import fixer
 import github_pr
+import usage
 from analyser import (LIST_KINDS, MAX_PAGE, AnalysisError, analyze_repository,
                       list_page, model_name, repository_name)
 
@@ -96,19 +97,36 @@ def cache_put(key: tuple, value: dict) -> None:
         _cache[key] = (time.monotonic(), value)
 
 
-def asset_version() -> str:
-    """Changes whenever a static file changes, so browsers never run stale JS or CSS."""
-    stamps = [int(f.stat().st_mtime) for f in STATIC_DIR.iterdir() if f.is_file()]
-    return format(max(stamps, default=0), "x")
+APP_DIR = STATIC_DIR / "app"   # the React build (npm run build in frontend/)
+
+
+@app.middleware("http")
+async def cache_headers(request: Request, call_next):
+    response = await call_next(request)
+    # Built files have a content hash in their name, so browsers can keep them for good.
+    if request.url.path.startswith("/static/app/assets/") and response.status_code == 200:
+        response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+    return response
+
+
+def page() -> HTMLResponse:
+    index_file = APP_DIR / "index.html"
+    if not index_file.exists():
+        return HTMLResponse("<h1>Frontend not built</h1><p>Run <code>cd frontend && npm install && npm run build</code>.</p>",
+                            status_code=503)
+    # no-cache: always check for a new build, whose asset names change with their content.
+    return HTMLResponse(index_file.read_text(encoding="utf-8"), headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/", include_in_schema=False)
 def index():
-    version = asset_version()
-    html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
-    html = html.replace('/static/app.js"', f'/static/app.js?v={version}"')
-    html = html.replace('/static/style.css"', f'/static/style.css?v={version}"')
-    return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
+    return page()
+
+
+@app.get("/settings", include_in_schema=False)
+@app.get("/settings/{section}", include_in_schema=False)
+def settings_page(section: str = ""):
+    return page()
 
 
 @app.get("/healthz", include_in_schema=False)
@@ -146,6 +164,7 @@ def analyze(body: AnalyzeRequest, request: Request):
 
     check_rate_limit(client_ip(request))
     try:
+        signed_in_as(request)
         report = analyze_repository(repo, use_ai=body.use_ai,
                                     include_samples=body.include_samples)
     except AnalysisError as exc:
@@ -219,6 +238,14 @@ def current_session(request: Request) -> Optional[dict]:
     return session
 
 
+def signed_in_as(request: Request) -> Optional[str]:
+    """Credit this request's AI usage to the signed-in user, if any."""
+    session = current_session(request)
+    login = (session or {}).get("user", {}).get("login")
+    usage.current_user.set(login)
+    return login
+
+
 def require_same_site(request: Request) -> None:
     # Cookie-authenticated writes must come from our own page's fetch() calls.
     if request.headers.get("x-requested-with") != "repo-analyser":
@@ -280,6 +307,16 @@ def me(request: Request):
     }
 
 
+@app.get("/api/usage")
+def ai_usage(request: Request):
+    """Token usage and limits for every AI model, for signed-in users."""
+    session = current_session(request)
+    if not session:
+        raise HTTPException(401, "Sign in with GitHub to see AI usage.")
+    login = session["user"].get("login")
+    return usage.snapshot(analyser.ai_providers(), login, paused=analyser._paused_wait)
+
+
 # ---------- AI fixes and pull requests ----------
 
 def store_proposal(proposal: dict) -> None:
@@ -309,6 +346,7 @@ def create_fixes(body: FixRequest, request: Request):
         raise HTTPException(503, "AI fixes need GROQ_API_KEY on the server.")
     check_rate_limit(client_ip(request), "fixes", FIX_RATE_LIMIT)
     try:
+        signed_in_as(request)
         proposal = fixer.generate_fixes(repo)
     except analyser.AIRateLimited as exc:
         raise HTTPException(429, {"message": str(exc), "wait": exc.wait},

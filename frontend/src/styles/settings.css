@@ -1,0 +1,87 @@
+/* Settings → Usage and Account. Uses the same colour variables as the rest of the page. */
+
+.settings { display: grid; grid-template-columns: 200px 1fr; gap: 24px; margin-top: 28px; align-items: start; }
+.settings-nav { position: sticky; top: 76px; }
+.settings-nav h1 { font-size: 1.35rem; margin: 4px 0 14px; }
+.settings-nav nav { display: flex; flex-direction: column; gap: 2px; }
+.settings-nav a {
+  display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 9px;
+  color: var(--text); text-decoration: none; font-weight: 500;
+}
+.settings-nav a svg { width: 16px; height: 16px; color: var(--muted); }
+.settings-nav a:hover { background: var(--accent-soft); }
+.settings-nav a[aria-current="page"] { background: var(--accent-soft); color: var(--accent); }
+.settings-nav a[aria-current="page"] svg { color: var(--accent); }
+.settings-body { min-width: 0; }
+
+.settings-card { padding: 22px 24px; }
+.settings-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 18px; }
+.settings-head h2 { margin: 0 0 4px; font-size: 1.2rem; }
+.settings-head p { margin: 0; max-width: 58ch; }
+.icon-btn { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.icon-btn svg { width: 14px; height: 14px; }
+.icon-btn[disabled] svg { animation: spin 0.9s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .icon-btn[disabled] svg { animation: none; } }
+
+.settings-empty { text-align: center; padding: 40px 24px; margin-top: 28px; }
+.settings-empty > svg { width: 34px; height: 34px; color: var(--accent); }
+.settings-empty h1 { font-size: 1.3rem; margin: 8px 0 6px; }
+.settings-empty p { max-width: 46ch; margin: 0 auto 18px; }
+.settings-empty .primary svg { width: 16px; height: 16px; }
+
+/* Usage summary tiles */
+.usage-tiles { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin: 0 0 22px; }
+.tile { border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; display: flex; flex-direction: column; gap: 2px; }
+.tile dt { color: var(--muted); font-size: 0.8rem; }
+.tile dd { margin: 0; font-size: 1.35rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+.usage-subhead { font-size: 0.95rem; margin: 6px 0 10px; }
+
+/* One card per model */
+.usage-models { list-style: none; padding: 0; margin: 0 0 22px; display: grid; gap: 12px; }
+.model-card { border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; }
+.model-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 10px; }
+.model-head > div { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.model-name { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.92rem; overflow-wrap: anywhere; }
+.status { font-size: 0.75rem; font-weight: 600; padding: 3px 9px; border-radius: 999px; background: var(--code); color: var(--muted); white-space: nowrap; }
+.status.ok { background: var(--good-soft); color: var(--good); }
+.status.warn { background: var(--warn-soft); color: var(--warn); }
+.model-line { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin: 0 0 8px; font-variant-numeric: tabular-nums; }
+.model-remaining { margin: 8px 0 0; font-size: 0.9rem; font-variant-numeric: tabular-nums; }
+
+.meter { height: 10px; border-radius: 999px; background: var(--code); overflow: hidden; }
+.meter span { display: block; height: 100%; border-radius: inherit; background: var(--accent); transition: width 0.4s ease; }
+.meter.warn span { background: var(--warn); }
+.meter.bad span { background: var(--bad); }
+@media (prefers-reduced-motion: reduce) { .meter span { transition: none; } }
+
+.model-stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px 14px; margin: 14px 0 6px; }
+.model-stats dt { color: var(--muted); font-size: 0.75rem; }
+.model-stats dd { margin: 2px 0 0; font-size: 0.9rem; font-variant-numeric: tabular-nums; }
+
+/* Last days, all models */
+.usage-history { list-style: none; display: flex; gap: 8px; align-items: stretch; height: 140px; padding: 0; margin: 0 0 16px; }
+.usage-history li { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 4px; min-width: 0; }
+.h-value { font-size: 0.72rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+.h-bar { flex: 1; width: 100%; max-width: 46px; display: flex; align-items: flex-end; background: var(--code); border-radius: 6px; overflow: hidden; }
+.h-bar span { width: 100%; background: var(--accent); opacity: 0.4; border-radius: 6px 6px 0 0; }
+.h-bar span.today { opacity: 1; }
+.h-day { font-size: 0.75rem; color: var(--muted); }
+.usage-foot { margin: 0; line-height: 1.55; }
+
+/* Account */
+.account-row { display: flex; align-items: center; gap: 12px; padding: 12px 0 16px; border-bottom: 1px solid var(--border); }
+.account-row > div { display: flex; flex-direction: column; flex: 1; min-width: 0; }
+.kv { display: grid; grid-template-columns: max-content 1fr; gap: 10px 20px; margin: 16px 0 20px; }
+.kv dt { color: var(--muted); font-size: 0.9rem; }
+.kv dd { margin: 0; }
+.danger-btn { display: inline-flex; align-items: center; gap: 6px; color: var(--bad); }
+.danger-btn svg { width: 15px; height: 15px; }
+
+@media (max-width: 760px) {
+  .settings { grid-template-columns: 1fr; gap: 12px; margin-top: 18px; }
+  .settings-nav { position: static; }
+  .settings-nav nav { flex-direction: row; }
+  .usage-tiles, .model-stats { grid-template-columns: repeat(2, 1fr); }
+  .settings-card { padding: 18px 16px; }
+}

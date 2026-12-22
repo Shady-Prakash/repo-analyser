@@ -16,10 +16,16 @@ After each analysis the page has these tabs:
 - **Actions**: every GitHub Actions workflow and the result of its latest run.
 - **Contributors**: the top 30 contributors by commit count.
 - **Structure** and **Raw data**: the detailed facts and the full JSON report.
+- **Settings → Usage** (signed-in users, from the profile menu): for every AI model in the
+  chain, today's tokens used, the daily token limit and what's left, plus requests, the
+  per-minute allowance, your own share and the last 7 days.
 
 - `analyser.py`: the analysis logic. It also runs on its own from the command line.
 - `app.py`: a FastAPI server with a JSON API (`POST /api/analyze`) and the web page.
-- `static/`: the web page (plain HTML, CSS and JS; no build step).
+- `usage.py`: counts AI tokens per model and per signed-in user, and learns the limits Groq reports.
+- `frontend/`: the web page, a React app built with Vite (`src/components`, `src/pages`,
+  `src/hooks`, `src/lib`).
+- `static/app/`: the built page that the server serves. It's committed, so deploying needs no Node.
 - `render.yaml`: one-click deployment to Render's free plan.
 
 ## Run locally
@@ -44,7 +50,21 @@ Tests:
 
 ```bash
 pytest
+cd frontend && npm test
 ```
+
+### Changing the web page
+
+The page is a React app in `frontend/`. After editing it, rebuild and commit `static/app/` too:
+
+```bash
+cd frontend
+npm install        # once
+npm run build      # writes ../static/app
+```
+
+While working on it, `npm run dev` serves it at http://localhost:5173 with instant reloads,
+passing `/api` and `/auth` calls to the Python server on port 8000.
 
 ## Deploy for free on Render
 
@@ -89,6 +109,26 @@ Render's free web service builds straight from your GitHub repository, gives you
    `repo-analyser/fixes-<date>`, commits the selected fixes, and opens a pull request from your
    account. If you can't push to the repository, it forks it to your account first. Nothing is
    merged: the maintainers review it.
+
+### How the review is made more reliable
+
+- **Pattern scanner.** Before the AI is asked, a fast scanner reads up to 60 source files
+  (12 without `GITHUB_TOKEN`) and flags well-known risks: SQL built from strings, shell
+  commands, `eval`, raw HTML rendering, unsafe deserialisation, TLS checks turned off,
+  credentials in code and more. It's a hint, not a verdict.
+- **Riskiest files first.** The AI reads the files with the most scanner hits and the riskiest
+  names (auth, API routes, database, payments). Large files are sent as excerpts around the
+  flagged lines instead of being skipped, and the AI gets a list of the repo's other files.
+- **Syntax check.** Every fix, and every combination of fixes in one pull request, is parsed
+  with tree-sitter (Python, JavaScript, TypeScript/TSX, Go, Rust, Java and more). A fix that
+  would break the file's syntax is left out.
+- **Double-check.** A second AI pass reviews each fix's diff and marks it *double-checked*,
+  *check carefully* (left unticked), or rejects it. It also flags fixes that change behaviour.
+  If the AI is busy, fixes are shown as not double-checked instead of being hidden.
+- **Also worth a look.** Scanner hits the AI didn't report are listed separately.
+
+It still doesn't run the code or its tests: the pull request says so, and the repository's
+own CI runs on it as usual.
 
 Nothing is written to GitHub until you click *Open pull request*. The fixes are rebuilt on the
 server from what the AI returned, so the browser can't change what gets committed.
@@ -160,7 +200,11 @@ name or a service address.
 | `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | none | GitHub OAuth app, for signing in to open pull requests. |
 | `PUBLIC_URL` | `https://repo-analyser-j9xb.onrender.com` (in `render.yaml`) | The site's address, used for the GitHub sign-in callback. |
 | `FIX_RATE_LIMIT_PER_MINUTE` | `3` | AI fix reviews per visitor IP per minute. |
+| `FIX_SCAN_FILES` | `60` (`12` without `GITHUB_TOKEN`) | Files the pattern scanner reads. |
+| `FIX_DOUBLE_CHECK` | `on` | `off` skips the second AI pass. |
 | `PR_RATE_LIMIT_PER_MINUTE` | `3` | Pull requests per visitor IP per minute. |
+| `USAGE_DAILY_TOKEN_LIMITS` | `openai/gpt-oss-120b=200000, openai/gpt-oss-20b=200000` | Daily token limits shown on the Usage page. Groq doesn't send these in its headers; when it refuses a request it states the real limit, which then replaces these. |
+| `USAGE_FILE` | `.data/usage.json` | Where today's token counts are kept, so a restart doesn't zero them. On Render's free plan the disk is wiped when the server sleeps or redeploys, so counts start again from zero then. |
 
 ## Security notes
 
